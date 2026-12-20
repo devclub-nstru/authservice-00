@@ -76,11 +76,6 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 	if err != nil {
 		return nil, "", nil, nil, nil, nil, err
 	}
-	if req.FrontChannelLogoutURI != nil && *req.FrontChannelLogoutURI != "" {
-		if err := validateLogoutURI(*req.FrontChannelLogoutURI, false); err != nil {
-			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.FrontChannelLogoutURI, err)
-		}
-	}
 	if req.BackChannelLogoutURI != nil && *req.BackChannelLogoutURI != "" {
 		if err := validateLogoutURI(*req.BackChannelLogoutURI, true); err != nil {
 			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.BackChannelLogoutURI, err)
@@ -106,9 +101,8 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 		ClientSecretHash:      secretHash,
 		Name:                  req.Name,
 		AvatarURL:             req.AvatarURL,
-		AccessMode:            accessMode,
-		FrontChannelLogoutURI: req.FrontChannelLogoutURI,
-		BackChannelLogoutURI:  req.BackChannelLogoutURI,
+		AccessMode:           accessMode,
+		BackChannelLogoutURI: req.BackChannelLogoutURI,
 	}
 
 	created, err := s.repo.Create(ctx, client, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains)
@@ -200,18 +194,13 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, r
 		}
 	}
 
-	if req.FrontChannelLogoutURI != nil && *req.FrontChannelLogoutURI != "" {
-		if err := validateLogoutURI(*req.FrontChannelLogoutURI, false); err != nil {
-			return fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.FrontChannelLogoutURI, err)
-		}
-	}
 	if req.BackChannelLogoutURI != nil && *req.BackChannelLogoutURI != "" {
 		if err := validateLogoutURI(*req.BackChannelLogoutURI, true); err != nil {
 			return fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.BackChannelLogoutURI, err)
 		}
 	}
 
-	err = s.repo.Update(ctx, id, req.Name, req.AvatarURL, accessModePtr, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains, req.FrontChannelLogoutURI, req.BackChannelLogoutURI)
+	err = s.repo.Update(ctx, id, req.Name, req.AvatarURL, accessModePtr, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains, req.BackChannelLogoutURI)
 	if err == nil {
 		// Invalidate CORS cache
 		s.redisClient.Del(ctx, "cors:allowed_origins")

@@ -19,7 +19,6 @@ type Client struct {
 	Name                  string    `json:"name"`
 	AvatarURL             *string   `json:"avatar_url,omitempty"`
 	AccessMode            string    `json:"access_mode"`
-	FrontChannelLogoutURI *string   `json:"frontchannel_logout_uri,omitempty"`
 	BackChannelLogoutURI  *string   `json:"backchannel_logout_uri,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
 	UpdatedAt             time.Time `json:"updated_at"`
