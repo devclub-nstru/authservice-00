@@ -55,7 +55,7 @@ func (h *Handler) StartGitHub(c *gin.Context) {
 // @Tags         oauth
 // @Produce      json
 // @Success      200  {object}  httpx.Response{data=map[string]string}
-// @Router       /oauth/google/link [get]
+// @Router       /oauth/google/link [post]
 func (h *Handler) LinkGoogle(c *gin.Context) {
 	h.startLink(c, "google")
 }
@@ -66,7 +66,7 @@ func (h *Handler) LinkGoogle(c *gin.Context) {
 // @Tags         oauth
 // @Produce      json
 // @Success      200  {object}  httpx.Response{data=map[string]string}
-// @Router       /oauth/github/link [get]
+// @Router       /oauth/github/link [post]
 func (h *Handler) LinkGitHub(c *gin.Context) {
 	h.startLink(c, "github")
 }

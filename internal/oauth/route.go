@@ -23,6 +23,6 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 		middleware.RateLimit("rl:oauth_link:user", cfg.OAuthRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
 		middleware.RateLimit("rl:oauth_link:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
-	linkGroup.GET("/google/link", handler.LinkGoogle)
-	linkGroup.GET("/github/link", handler.LinkGitHub)
+	linkGroup.POST("/google/link", handler.LinkGoogle)
+	linkGroup.POST("/github/link", handler.LinkGitHub)
 }

@@ -165,3 +165,53 @@ func TestRequireSessionExpiredAccessTokenDoesNotClearRefreshCookie(t *testing.T)
 		t.Fatalf("expected no cookies cleared on expired access token, got %d", len(w.Result().Cookies()))
 	}
 }
+
+func TestCSRFOriginCheck(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := testAuthConfig()
+	cfg.FrontendBaseURL = "https://app.example.com"
+
+	r := gin.New()
+	r.Use(CSRFOriginCheck(cfg))
+	r.GET("/read", func(c *gin.Context) { c.Status(http.StatusOK) })
+	r.POST("/mutate", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	tests := []struct {
+		name         string
+		method       string
+		path         string
+		origin       string
+		referer      string
+		secFetchSite string
+		wantStatus   int
+	}{
+		{name: "safe GET allowed", method: http.MethodGet, path: "/read", origin: "https://evil.com", wantStatus: http.StatusOK},
+		{name: "matching Origin allowed", method: http.MethodPost, path: "/mutate", origin: "https://app.example.com", secFetchSite: "cross-site", wantStatus: http.StatusOK},
+		{name: "mismatched Origin blocked", method: http.MethodPost, path: "/mutate", origin: "https://evil.com", wantStatus: http.StatusForbidden},
+		{name: "null Origin blocked", method: http.MethodPost, path: "/mutate", origin: "null", wantStatus: http.StatusForbidden},
+		{name: "matching Referer allowed", method: http.MethodPost, path: "/mutate", referer: "https://app.example.com/settings", wantStatus: http.StatusOK},
+		{name: "mismatched Referer blocked", method: http.MethodPost, path: "/mutate", referer: "https://evil.com/phish", wantStatus: http.StatusForbidden},
+		{name: "Sec-Fetch-Site cross-site without Origin blocked", method: http.MethodPost, path: "/mutate", secFetchSite: "cross-site", wantStatus: http.StatusForbidden},
+		{name: "Sec-Fetch-Site same-origin allowed", method: http.MethodPost, path: "/mutate", secFetchSite: "same-origin", wantStatus: http.StatusOK},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.path, nil)
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+			if tt.referer != "" {
+				req.Header.Set("Referer", tt.referer)
+			}
+			if tt.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tt.secFetchSite)
+			}
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != tt.wantStatus {
+				t.Fatalf("got status %d, want %d (body: %s)", w.Code, tt.wantStatus, w.Body.String())
+			}
+		})
+	}
+}

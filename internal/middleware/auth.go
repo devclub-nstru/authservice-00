@@ -14,7 +14,14 @@ import (
 )
 
 func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFunc {
+	allowedOrigin := normalizeOrigin(cfg.FrontendBaseURL)
 	return func(c *gin.Context) {
+		if !validateCSRFOrigin(c.Request, allowedOrigin) {
+			httpx.RespondError(c, http.StatusForbidden, "csrf_origin_mismatch", "cross-site request blocked", nil)
+			c.Abort()
+			return
+		}
+
 		accessToken := sessions.ReadAccessTokenCookie(c, cfg)
 		deviceID := sessions.ReadDeviceCookie(c, cfg)
 		if accessToken == "" || deviceID == "" {

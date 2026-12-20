@@ -44,6 +44,7 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 
 	// Refresh: generous NAT-safe IP flood cap + failure bucket for forged/invalid refresh tokens
 	group.POST("/refresh",
+		middleware.CSRFOriginCheck(cfg),
 		middleware.RateLimit("rl:refresh:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 		middleware.FailureRateLimit("rl:refresh:fail:ip", cfg.IPFailureRateLimitPerWindow, 10*time.Minute, middleware.IsAuthFailure,
 			middleware.ExtractIP()),

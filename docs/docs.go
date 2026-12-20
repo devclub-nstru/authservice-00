@@ -3154,7 +3154,7 @@ const docTemplate = `{
             }
         },
         "/oauth/github/link": {
-            "get": {
+            "post": {
                 "description": "Link GitHub account to the currently authenticated user",
                 "produces": [
                     "application/json"
@@ -3284,7 +3284,7 @@ const docTemplate = `{
             }
         },
         "/oauth/google/link": {
-            "get": {
+            "post": {
                 "description": "Link Google account to the currently authenticated user",
                 "produces": [
                     "application/json"
