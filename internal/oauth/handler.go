@@ -242,6 +242,8 @@ func (h *Handler) renderCallback(c *gin.Context, redirect bool, errCode string, 
 	var callbackURL *url.URL
 	if errCode != "" {
 		callbackURL, _ = url.Parse(h.cfg.FrontendBaseURL + "/login")
+	} else if mfaReq, ok := data["mfa_required"].(bool); ok && mfaReq {
+		callbackURL, _ = url.Parse(h.cfg.FrontendBaseURL + "/mfa-verify")
 	} else {
 		callbackURL, _ = url.Parse(h.cfg.FrontendBaseURL + "/")
 	}
