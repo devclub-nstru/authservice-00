@@ -40,11 +40,14 @@ func (h *Handler) List(c *gin.Context) {
 		return
 	}
 
+	currentSessionID, _ := c.Get(ctxkeys.SessionIDKey)
+	currentSessionIDStr, _ := currentSessionID.(string)
+
 	var items []gin.H
 	for _, session := range sessions {
 		items = append(items, gin.H{
 			"id":           session.ID,
-			"device_id":    session.DeviceID,
+			"is_current":   session.ID.String() == currentSessionIDStr,
 			"ip_address":   session.IPAddress,
 			"user_agent":   session.UserAgent,
 			"created_at":   session.CreatedAt,

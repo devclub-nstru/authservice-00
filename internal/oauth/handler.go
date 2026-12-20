@@ -9,6 +9,7 @@ import (
 	"kael/internal/config"
 	"kael/internal/ctxkeys"
 	"kael/internal/httpx"
+	"kael/internal/sessions"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -114,11 +115,12 @@ func (h *Handler) startLink(c *gin.Context, provider string) {
 }
 
 func (h *Handler) start(c *gin.Context, provider string, mode string, userID *uuid.UUID) {
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
 	ipAddress := c.ClientIP()
 	userAgent := c.GetHeader("User-Agent")
 	txID := c.Query("tx")
 
-	url, err := h.svc.StartAuth(provider, mode, userID, ipAddress, userAgent, txID)
+	url, err := h.svc.StartAuth(provider, mode, userID, deviceID, ipAddress, userAgent, txID)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "oauth_start_failed", err.Error(), nil)
 		return
@@ -161,8 +163,10 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 		return
 	}
 
-	if loginResult.SessionToken != "" {
-		auth.SetSessionCookie(c, h.cfg, loginResult.SessionToken, loginResult.DeviceID, loginResult.SessionExpiry)
+	if loginResult.Tokens != nil {
+		auth.SetAuthCookies(c, h.cfg, loginResult.Tokens, loginResult.DeviceID)
+	} else if loginResult.DeviceID != "" {
+		auth.SetDeviceCookie(c, h.cfg, loginResult.DeviceID)
 	}
 
 	// If this social login was initiated as part of an OIDC authorization transaction

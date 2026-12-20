@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,13 +78,12 @@ type Profile struct {
 }
 
 type LoginResult struct {
-	User          *users.User
-	MFARequired   bool
-	MFAToken      string
-	MFAMethods    []string
-	SessionToken  string
-	SessionExpiry time.Time
-	DeviceID      string
+	User        *users.User
+	MFARequired bool
+	MFAToken    string
+	MFAMethods  []string
+	Tokens      *sessions.TokenPair
+	DeviceID    string
 }
 
 func NewService(cfg *config.Config, usersRepo *users.Repository, sessionsService *sessions.Service, mfaRepo *mfa.Repository, tokensRepo *tokens.Repository, oauthLister OAuthProviderLister, clientConnections ClientConnectionStore, oidcTokens OIDCTokenRevoker, asynqClient *asynq.Client) (*Service, error) {
@@ -230,15 +230,14 @@ func (s *Service) CompleteLogin(ctx context.Context, user *users.User, deviceID 
 		return nil, err
 	}
 	if len(factors) == 0 {
-		session, token, err := s.sessions.Create(ctx, user.ID, deviceID, ipAddress, userAgent)
+		_, pair, err := s.sessions.Create(ctx, user.ID, deviceID, ipAddress, userAgent)
 		if err != nil {
 			return nil, err
 		}
 		return &LoginResult{
-			User:          user,
-			SessionToken:  token,
-			SessionExpiry: session.ExpiresAt,
-			DeviceID:      deviceID,
+			User:     user,
+			Tokens:   pair,
+			DeviceID: deviceID,
 		}, nil
 	}
 
@@ -256,11 +255,17 @@ func (s *Service) CompleteLogin(ctx context.Context, user *users.User, deviceID 
 	}, nil
 }
 
-func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor string, code string) (*LoginResult, error) {
+func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor string, code string, cookieDeviceID string) (*LoginResult, error) {
 	challengeHash := security.HashToken(challengeToken)
 	challenge, err := s.mfaRepo.FindChallengeByTokenHash(ctx, challengeHash)
 	if err != nil {
 		return nil, ErrMFANotConfigured
+	}
+
+	if challenge.DeviceID != nil && *challenge.DeviceID != "" {
+		if cookieDeviceID == "" || subtle.ConstantTimeCompare([]byte(*challenge.DeviceID), []byte(cookieDeviceID)) != 1 {
+			return nil, sessions.ErrDeviceMismatch
+		}
 	}
 
 	user, err := s.usersRepo.FindByID(ctx, challenge.UserID)
@@ -350,16 +355,15 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 		userAgent = *challenge.UserAgent
 	}
 
-	session, token, err := s.sessions.Create(ctx, challenge.UserID, deviceID, ipAddress, userAgent)
+	_, pair, err := s.sessions.Create(ctx, challenge.UserID, deviceID, ipAddress, userAgent)
 	if err != nil {
 		return nil, err
 	}
 
 	return &LoginResult{
-		User:          user,
-		SessionToken:  token,
-		SessionExpiry: session.ExpiresAt,
-		DeviceID:      deviceID,
+		User:     user,
+		Tokens:   pair,
+		DeviceID: deviceID,
 	}, nil
 }
 
@@ -401,12 +405,8 @@ func (s *Service) TriggerMFA(ctx context.Context, challengeToken string, factor 
 	})
 }
 
-func (s *Service) Refresh(ctx context.Context, token string, deviceID string) (*LoginResult, error) {
-	session, err := s.sessions.Validate(ctx, token, deviceID)
-	if err != nil {
-		return nil, err
-	}
-	newToken, err := s.sessions.Rotate(ctx, session.ID)
+func (s *Service) Refresh(ctx context.Context, refreshToken string, deviceID string) (*LoginResult, error) {
+	session, pair, err := s.sessions.ValidateAndRotateRefresh(ctx, refreshToken, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -415,10 +415,9 @@ func (s *Service) Refresh(ctx context.Context, token string, deviceID string) (*
 		return nil, err
 	}
 	return &LoginResult{
-		User:          user,
-		SessionToken:  newToken,
-		SessionExpiry: time.Now().Add(s.cfg.SessionRefreshTTL),
-		DeviceID:      deviceID,
+		User:     user,
+		Tokens:   pair,
+		DeviceID: deviceID,
 	}, nil
 }
 
@@ -426,7 +425,7 @@ func (s *Service) ensureDeviceID(deviceID string) (string, error) {
 	if deviceID != "" {
 		return deviceID, nil
 	}
-	return security.GenerateToken(16)
+	return security.GenerateToken(24)
 }
 
 func (s *Service) SetSLOHandler(handler SingleLogoutHandler) {

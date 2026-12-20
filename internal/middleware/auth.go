@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 
 	"kael/internal/config"
@@ -13,30 +14,31 @@ import (
 
 func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		cookieValue, err := c.Cookie(cfg.SessionCookieName)
-		if err != nil || cookieValue == "" {
-			httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "session cookie required", nil)
+		accessToken := sessions.ReadAccessTokenCookie(c, cfg)
+		deviceID := sessions.ReadDeviceCookie(c, cfg)
+		if accessToken == "" || deviceID == "" {
+			httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication cookie required", nil)
 			c.Abort()
 			return
 		}
 
-		token, deviceID, ok := sessions.DecodeCookieValue(cookieValue)
-		if !ok {
-			httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "invalid session", nil)
-			c.Abort()
-			return
-		}
-
-		session, err := service.Validate(c.Request.Context(), token, deviceID)
+		session, err := service.ValidateAccess(c.Request.Context(), accessToken, deviceID)
 		if err != nil {
-			switch err {
-			case sessions.ErrSessionExpired:
+			switch {
+			case errors.Is(err, sessions.ErrDeviceMismatch):
+				sessions.ClearAuthCookies(c, cfg)
+				httpx.RespondError(c, http.StatusUnauthorized, "device_mismatch", "device id mismatch", nil)
+			case errors.Is(err, sessions.ErrTokenExpired):
+				httpx.RespondError(c, http.StatusUnauthorized, "token_expired", "access token expired", nil)
+			case errors.Is(err, sessions.ErrSessionExpired):
+				sessions.ClearAuthCookies(c, cfg)
 				httpx.RespondError(c, http.StatusUnauthorized, "session_expired", "session expired", nil)
-			case sessions.ErrMFAPending:
+			case errors.Is(err, sessions.ErrMFAPending):
 				httpx.RespondError(c, http.StatusForbidden, "mfa_pending", "mfa verification required", nil)
-			case sessions.ErrEmailNotVerified:
+			case errors.Is(err, sessions.ErrEmailNotVerified):
 				httpx.RespondError(c, http.StatusForbidden, "email_not_verified", "email verification required", nil)
 			default:
+				sessions.ClearAuthCookies(c, cfg)
 				httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "invalid session", nil)
 			}
 			c.Abort()
@@ -45,6 +47,7 @@ func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFu
 
 		c.Set(ctxkeys.UserIDKey, session.UserID.String())
 		c.Set(ctxkeys.SessionIDKey, session.ID.String())
+		c.Set(ctxkeys.DeviceIDKey, session.DeviceID)
 		c.Next()
 	}
 }

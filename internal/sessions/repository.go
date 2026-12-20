@@ -20,15 +20,16 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 func (r *Repository) Create(ctx context.Context, session Session) (*Session, error) {
 	query := `
 		WITH inserted AS (
-			INSERT INTO sessions (user_id, device_id, session_token_hash, ip_address, user_agent, expires_at, is_active, mfa_pending)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			INSERT INTO sessions (id, user_id, device_id, session_token_hash, ip_address, user_agent, expires_at, is_active, mfa_pending)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			RETURNING id, user_id, device_id, session_token_hash, ip_address, user_agent, created_at, last_seen_at, expires_at, revoked_at, is_active, mfa_pending
 		)
 		SELECT i.*, u.email_verified
 		FROM inserted i
 		JOIN users u ON i.user_id = u.id`
-	
+
 	row := r.db.QueryRow(ctx, query,
+		session.ID,
 		session.UserID,
 		session.DeviceID,
 		session.TokenHash,
@@ -57,6 +58,16 @@ func (r *Repository) FindByTokenHash(ctx context.Context, tokenHash string) (*Se
 		JOIN users u ON s.user_id = u.id
 		WHERE s.session_token_hash = $1`
 	row := r.db.QueryRow(ctx, query, tokenHash)
+	return scanSession(row)
+}
+
+func (r *Repository) FindByID(ctx context.Context, sessionID uuid.UUID) (*Session, error) {
+	query := `
+		SELECT s.id, s.user_id, s.device_id, s.session_token_hash, s.ip_address, s.user_agent, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, s.is_active, s.mfa_pending, u.email_verified
+		FROM sessions s
+		JOIN users u ON s.user_id = u.id
+		WHERE s.id = $1`
+	row := r.db.QueryRow(ctx, query, sessionID)
 	return scanSession(row)
 }
 
@@ -117,6 +128,12 @@ func (r *Repository) MarkConsumed(ctx context.Context, sessionID uuid.UUID) erro
 func (r *Repository) RevokeByTokenHash(ctx context.Context, tokenHash string) error {
 	query := `UPDATE sessions SET revoked_at = $2, is_active = false WHERE session_token_hash = $1`
 	_, err := r.db.Exec(ctx, query, tokenHash, time.Now())
+	return err
+}
+
+func (r *Repository) RevokeByIDInternal(ctx context.Context, sessionID uuid.UUID) error {
+	query := `UPDATE sessions SET revoked_at = $2, is_active = false WHERE id = $1`
+	_, err := r.db.Exec(ctx, query, sessionID, time.Now())
 	return err
 }
 

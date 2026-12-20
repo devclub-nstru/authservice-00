@@ -69,12 +69,7 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	deviceID := ""
-	if cookieValue, err := c.Cookie(h.cfg.SessionCookieName); err == nil && cookieValue != "" {
-		if _, existingDeviceID, ok := sessions.DecodeCookieValue(cookieValue); ok {
-			deviceID = existingDeviceID
-		}
-	}
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
 
 	result, err := h.service.Login(c.Request.Context(), req, deviceID, c.ClientIP(), c.GetHeader("User-Agent"))
 	if err != nil {
@@ -89,8 +84,10 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	if result.SessionToken != "" && result.DeviceID != "" {
-		SetSessionCookie(c, h.cfg, result.SessionToken, result.DeviceID, result.SessionExpiry)
+	if result.Tokens != nil && result.DeviceID != "" {
+		SetAuthCookies(c, h.cfg, result.Tokens, result.DeviceID)
+	} else if result.DeviceID != "" {
+		SetDeviceCookie(c, h.cfg, result.DeviceID)
 	}
 
 	uid := result.User.ID
@@ -128,8 +125,12 @@ func (h *Handler) VerifyMFA(c *gin.Context) {
 		return
 	}
 
-	result, err := h.service.VerifyMFA(c.Request.Context(), req.ChallengeToken, req.Factor, req.Code)
+	cookieDeviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	result, err := h.service.VerifyMFA(c.Request.Context(), req.ChallengeToken, req.Factor, req.Code, cookieDeviceID)
 	if err != nil {
+		if err == sessions.ErrDeviceMismatch {
+			ClearAuthCookies(c, h.cfg)
+		}
 		h.audit.Record(c.Request.Context(), audit.Event{
 			Action:    audit.ActionMFAFailed,
 			Status:    audit.StatusFailure,
@@ -141,8 +142,8 @@ func (h *Handler) VerifyMFA(c *gin.Context) {
 		return
 	}
 
-	if result.SessionToken != "" {
-		SetSessionCookie(c, h.cfg, result.SessionToken, result.DeviceID, result.SessionExpiry)
+	if result.Tokens != nil {
+		SetAuthCookies(c, h.cfg, result.Tokens, result.DeviceID)
 	}
 
 	uid := result.User.ID
@@ -187,26 +188,22 @@ func (h *Handler) TriggerMFA(c *gin.Context) {
 // @Failure      401  {object}  httpx.Response{error=httpx.ErrorResponse}
 // @Router       /auth/refresh [post]
 func (h *Handler) Refresh(c *gin.Context) {
-	cookieValue, err := c.Cookie(h.cfg.SessionCookieName)
-	if err != nil || cookieValue == "" {
-		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "session cookie required", nil)
+	refreshToken := sessions.ReadRefreshTokenCookie(c, h.cfg)
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	if refreshToken == "" || deviceID == "" {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "refresh token cookie required", nil)
 		return
 	}
 
-	token, deviceID, ok := sessions.DecodeCookieValue(cookieValue)
-	if !ok {
-		httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "invalid session", nil)
-		return
-	}
-
-	result, err := h.service.Refresh(c.Request.Context(), token, deviceID)
+	result, err := h.service.Refresh(c.Request.Context(), refreshToken, deviceID)
 	if err != nil {
+		ClearAuthCookies(c, h.cfg)
 		h.handleError(c, err)
 		return
 	}
 
-	if result.SessionToken != "" {
-		SetSessionCookie(c, h.cfg, result.SessionToken, deviceID, result.SessionExpiry)
+	if result.Tokens != nil {
+		SetAuthCookies(c, h.cfg, result.Tokens, result.DeviceID)
 	}
 	httpx.Respond(c, http.StatusOK, AuthResponse{User: mapUser(result.User)})
 }
@@ -233,7 +230,7 @@ func (h *Handler) Logout(c *gin.Context) {
 				IPAddress:   c.ClientIP(),
 				UserAgent:   c.GetHeader("User-Agent"),
 			})
-			ClearSessionCookie(c, h.cfg)
+			ClearAuthCookies(c, h.cfg)
 			httpx.Respond(c, http.StatusOK, gin.H{
 				"logged_out":               true,
 				"frontchannel_logout_urls": frontChannelURLs,
@@ -242,7 +239,7 @@ func (h *Handler) Logout(c *gin.Context) {
 		}
 	}
 
-	ClearSessionCookie(c, h.cfg)
+	ClearAuthCookies(c, h.cfg)
 	httpx.Respond(c, http.StatusOK, gin.H{"logged_out": true})
 }
 
@@ -533,6 +530,8 @@ func (h *Handler) handleError(c *gin.Context, err error) {
 		httpx.RespondError(c, http.StatusBadRequest, "mfa_invalid_code", err.Error(), nil)
 	case tokens.ErrTokenInvalid:
 		httpx.RespondError(c, http.StatusBadRequest, "token_invalid", err.Error(), nil)
+	case sessions.ErrDeviceMismatch:
+		httpx.RespondError(c, http.StatusUnauthorized, "device_mismatch", err.Error(), nil)
 	case sessions.ErrSessionExpired:
 		httpx.RespondError(c, http.StatusUnauthorized, "session_expired", err.Error(), nil)
 	case sessions.ErrSessionInvalid:

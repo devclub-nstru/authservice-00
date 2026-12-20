@@ -26,13 +26,19 @@ type Config struct {
 	RedisPassword string
 	RedisDB       int
 
-	SessionCookieName     string
-	SessionCookieDomain   string
-	SessionCookieSecure   bool
-	SessionCookieSameSite string
-	SessionTTL            time.Duration
-	SessionRefreshTTL     time.Duration
-	SessionIdleTTL        time.Duration
+	SessionCookieName      string
+	SessionCookieDomain    string
+	SessionCookieSecure    bool
+	SessionCookieSameSite  string
+	SessionTTL             time.Duration
+	SessionRefreshTTL      time.Duration
+	SessionIdleTTL         time.Duration
+	DeviceCookieName       string
+	DeviceCookieTTL        time.Duration
+	AccessTokenCookieName  string
+	RefreshTokenCookieName string
+	AccessTokenTTL         time.Duration
+	AuthTokenSecret        string
 
 	BcryptCost int
 
@@ -102,13 +108,19 @@ func Load() (*Config, error) {
 		RedisPassword: getString("REDIS_PASSWORD", ""),
 		RedisDB:       getInt("REDIS_DB", 0),
 
-		SessionCookieName:     getString("SESSION_COOKIE_NAME", "kael_session"),
-		SessionCookieDomain:   getString("SESSION_COOKIE_DOMAIN", ""),
-		SessionCookieSecure:   getBool("SESSION_COOKIE_SECURE", true),
-		SessionCookieSameSite: getString("SESSION_COOKIE_SAMESITE", "Lax"),
-		SessionTTL:            getDuration("SESSION_TTL", 24*time.Hour),
-		SessionRefreshTTL:     getDuration("SESSION_REFRESH_TTL", 24*time.Hour),
-		SessionIdleTTL:        getDuration("SESSION_IDLE_TTL", 30*time.Minute),
+		SessionCookieName:      getString("SESSION_COOKIE_NAME", "kael_session"),
+		SessionCookieDomain:    getString("SESSION_COOKIE_DOMAIN", ""),
+		SessionCookieSecure:    getBool("SESSION_COOKIE_SECURE", true),
+		SessionCookieSameSite:  getString("SESSION_COOKIE_SAMESITE", "Lax"),
+		SessionTTL:             getDuration("SESSION_TTL", 24*time.Hour),
+		SessionRefreshTTL:      getDuration("SESSION_REFRESH_TTL", 24*time.Hour),
+		SessionIdleTTL:         getDuration("SESSION_IDLE_TTL", 30*time.Minute),
+		DeviceCookieName:       getString("DEVICE_COOKIE_NAME", "kael_device_id"),
+		DeviceCookieTTL:        getDuration("DEVICE_COOKIE_TTL", 365*24*time.Hour),
+		AccessTokenCookieName:  getString("ACCESS_TOKEN_COOKIE_NAME", "kael_access_token"),
+		RefreshTokenCookieName: getString("REFRESH_TOKEN_COOKIE_NAME", "kael_refresh_token"),
+		AccessTokenTTL:         getDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
+		AuthTokenSecret:        getString("AUTH_TOKEN_SECRET", ""),
 
 		BcryptCost: getInt("BCRYPT_COST", 12),
 
@@ -155,6 +167,10 @@ func Load() (*Config, error) {
 		OIDCIssuer:          getString("OIDC_ISSUER", ""),
 
 		TrustedProxies: getStringSlice("TRUSTED_PROXIES"),
+	}
+
+	if len(cfg.AuthTokenSecret) < 32 {
+		return nil, fmt.Errorf("AUTH_TOKEN_SECRET must be set and at least 32 bytes long")
 	}
 
 	return cfg, nil

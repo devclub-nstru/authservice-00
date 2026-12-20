@@ -1,8 +1,9 @@
 package ctxkeys
 
 const (
-	UserIDKey   = "userID"
+	UserIDKey    = "userID"
 	SessionIDKey = "sessionID"
+	DeviceIDKey  = "deviceID"
 	ClientIDKey  = "clientID"
 )
 

@@ -63,7 +63,7 @@ func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repositor
 	}
 }
 
-func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, ipAddress string, userAgent string, txID string) (string, error) {
+func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, deviceID string, ipAddress string, userAgent string, txID string) (string, error) {
 	state, err := security.GenerateToken(16)
 	if err != nil {
 		return "", err
@@ -77,6 +77,9 @@ func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, ipA
 		"mode":       mode,
 		"ip_address": ipAddress,
 		"user_agent": userAgent,
+	}
+	if deviceID != "" {
+		payload["device_id"] = deviceID
 	}
 	if userID != nil {
 		payload["user_id"] = userID.String()

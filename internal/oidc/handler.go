@@ -410,7 +410,7 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 		frontChannelURLs, err = h.service.PerformSingleLogout(c.Request.Context(), sessionID)
 		if err == nil {
 			_ = h.sessionsService.Revoke(c.Request.Context(), userID, sessionID)
-			ClearSessionCookie(c, h.cfg)
+			sessions.ClearAuthCookies(c, h.cfg)
 			h.audit.Record(c.Request.Context(), audit.Event{
 				ActorUserID: &userID,
 				Action:      audit.ActionOIDCLogout,
@@ -512,26 +512,6 @@ func buildLogoutHTML(urls []string, redirectURL string, nonce string) string {
 </html>`, html.EscapeString(nonce), redirectURL, html.EscapeString(nonce), iframes.String())
 }
 
-func ClearSessionCookie(c *gin.Context, cfg *config.Config) {
-	sameSite := http.SameSiteLaxMode
-	switch strings.ToLower(cfg.SessionCookieSameSite) {
-	case "strict":
-		sameSite = http.SameSiteStrictMode
-	case "none":
-		sameSite = http.SameSiteNoneMode
-	}
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     cfg.SessionCookieName,
-		Value:    "",
-		Path:     "/",
-		Domain:   cfg.SessionCookieDomain,
-		HttpOnly: true,
-		Secure:   cfg.SessionCookieSecure,
-		MaxAge:   -1,
-		SameSite: sameSite,
-	})
-}
-
 // Discovery returns the OpenID Connect discovery document
 // @Summary      OIDC Discovery
 // @Description  Return the OpenID Connect discovery document
@@ -585,18 +565,17 @@ func (h *Handler) Introspect(c *gin.Context) {
 }
 
 func (h *Handler) resolveSession(c *gin.Context) (uuid.UUID, uuid.UUID, error) {
-	cookieValue, err := c.Cookie(h.cfg.SessionCookieName)
-	if err != nil || cookieValue == "" {
+	accessToken := sessions.ReadAccessTokenCookie(c, h.cfg)
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	if accessToken == "" || deviceID == "" {
 		return uuid.Nil, uuid.Nil, ErrSessionRequired
 	}
 
-	token, deviceID, ok := sessions.DecodeCookieValue(cookieValue)
-	if !ok {
-		return uuid.Nil, uuid.Nil, ErrSessionRequired
-	}
-
-	session, err := h.sessionsService.Validate(c.Request.Context(), token, deviceID)
+	session, err := h.sessionsService.ValidateAccess(c.Request.Context(), accessToken, deviceID)
 	if err != nil {
+		if err == sessions.ErrDeviceMismatch {
+			sessions.ClearAuthCookies(c, h.cfg)
+		}
 		if err == sessions.ErrMFAPending {
 			return uuid.Nil, uuid.Nil, ErrMFAPending
 		}
