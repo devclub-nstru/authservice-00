@@ -4371,9 +4371,6 @@ const docTemplate = `{
                 "created_at": {
                     "type": "string"
                 },
-                "frontchannel_logout_uri": {
-                    "type": "string"
-                },
                 "id": {
                     "type": "string"
                 },
@@ -4423,9 +4420,6 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "backchannel_logout_uri": {
-                    "type": "string"
-                },
-                "frontchannel_logout_uri": {
                     "type": "string"
                 },
                 "name": {
@@ -4530,9 +4524,6 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "backchannel_logout_uri": {
-                    "type": "string"
-                },
-                "frontchannel_logout_uri": {
                     "type": "string"
                 },
                 "name": {

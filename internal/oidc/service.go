@@ -803,8 +803,8 @@ func (s *Service) Discovery() *DiscoveryDocument {
 		TokenEndpointAuthMethodsSupported:  []string{"client_secret_basic", "client_secret_post"},
 		CodeChallengeMethodsSupported:      []string{"S256"},
 		GrantTypesSupported:                []string{"authorization_code", "refresh_token"},
-		FrontchannelLogoutSupported:        true,
-		FrontchannelLogoutSessionSupported: true,
+		FrontchannelLogoutSupported:        false,
+		FrontchannelLogoutSessionSupported: false,
 		BackchannelLogoutSupported:         true,
 		BackchannelLogoutSessionSupported:  true,
 	}
@@ -988,7 +988,7 @@ func verifyPKCE(challenge string, verifier string) bool {
 	return computed == challenge
 }
 
-func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) ([]string, error) {
+func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) error {
 	rows, err := s.repo.db.Query(ctx, `
 		SELECT DISTINCT client_id
 		FROM oidc_tokens
@@ -996,7 +996,7 @@ func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) 
 		sessionID,
 	)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 
@@ -1004,12 +1004,10 @@ func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) 
 	for rows.Next() {
 		var id uuid.UUID
 		if err := rows.Scan(&id); err != nil {
-			return nil, err
+			return err
 		}
 		clientIDs = append(clientIDs, id)
 	}
-
-	var frontChannelURLs []string
 
 	for _, clientID := range clientIDs {
 		client, err := s.clientRepo.FindByID(ctx, clientID)
@@ -1029,21 +1027,6 @@ func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) 
 		if client.BackChannelLogoutURI != nil && *client.BackChannelLogoutURI != "" {
 			s.triggerBackChannelLogout(ctx, client.ClientID, *client.BackChannelLogoutURI, userID, sessionID)
 		}
-
-		if client.FrontChannelLogoutURI != nil && *client.FrontChannelLogoutURI != "" {
-			issuer := s.cfg.OIDCIssuer
-			if issuer == "" {
-				issuer = s.cfg.APIBaseURL
-			}
-			fcURL, err := url.Parse(*client.FrontChannelLogoutURI)
-			if err == nil {
-				q := fcURL.Query()
-				q.Set("iss", issuer)
-				q.Set("sid", sessionID.String())
-				fcURL.RawQuery = q.Encode()
-				frontChannelURLs = append(frontChannelURLs, fcURL.String())
-			}
-		}
 	}
 
 	_, err = s.repo.db.Exec(ctx, `
@@ -1052,11 +1035,7 @@ func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) 
 		WHERE session_id = $1 AND revoked_at IS NULL`,
 		sessionID, time.Now(),
 	)
-	if err != nil {
-		return nil, err
-	}
-
-	return frontChannelURLs, nil
+	return err
 }
 
 func (s *Service) triggerBackChannelLogout(ctx context.Context, clientID string, backChannelURI string, userID uuid.UUID, sessionID uuid.UUID) {

@@ -515,7 +515,6 @@ func mapClientResponse(client *Client, uris []string, postLogoutURIs []string, o
 		PostLogoutRedirectURIs: postLogoutURIs,
 		AllowedOrigins:         origins,
 		AllowedDomains:         domains,
-		FrontChannelLogoutURI:  client.FrontChannelLogoutURI,
 		BackChannelLogoutURI:   client.BackChannelLogoutURI,
 		CreatedAt:              client.CreatedAt,
 		UpdatedAt:              client.UpdatedAt,

@@ -208,8 +208,6 @@ definitions:
         type: string
       created_at:
         type: string
-      frontchannel_logout_uri:
-        type: string
       id:
         type: string
       name:
@@ -240,8 +238,6 @@ definitions:
       avatar_url:
         type: string
       backchannel_logout_uri:
-        type: string
-      frontchannel_logout_uri:
         type: string
       name:
         type: string
@@ -313,8 +309,6 @@ definitions:
       avatar_url:
         type: string
       backchannel_logout_uri:
-        type: string
-      frontchannel_logout_uri:
         type: string
       name:
         type: string

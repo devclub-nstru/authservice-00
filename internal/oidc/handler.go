@@ -2,7 +2,6 @@ package oidc
 
 import (
 	"fmt"
-	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"kael/internal/config"
 	"kael/internal/httpx"
 	"kael/internal/middleware"
-	"kael/internal/security"
 	"kael/internal/sessions"
 
 	"github.com/gin-gonic/gin"
@@ -430,10 +428,9 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 		}
 	}
 
-	var frontChannelURLs []string
 	if sessionID != uuid.Nil && userID != uuid.Nil {
-		// Trigger SLO and revoke OIDC tokens / platform session
-		frontChannelURLs, err = h.service.PerformSingleLogout(c.Request.Context(), sessionID)
+		// Trigger back-channel SLO and revoke OIDC tokens / platform session
+		err = h.service.PerformSingleLogout(c.Request.Context(), sessionID)
 		if err == nil {
 			_ = h.sessionsService.Revoke(c.Request.Context(), userID, sessionID)
 			sessions.ClearAuthCookies(c, h.cfg)
@@ -465,77 +462,7 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 		}
 	}
 
-	// If we have front-channel iframes, render HTML with a scoped CSP and escaped URLs
-	if len(frontChannelURLs) > 0 {
-		nonce, _ := security.GenerateToken(16)
-		frameOrigins := extractFrameOrigins(frontChannelURLs)
-		csp := fmt.Sprintf(
-			"default-src 'self'; script-src 'nonce-%s'; style-src 'nonce-%s'; frame-src %s",
-			nonce, nonce, strings.Join(frameOrigins, " "),
-		)
-		c.Header("Content-Security-Policy", csp)
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, buildLogoutHTML(frontChannelURLs, redirectURL, nonce))
-		return
-	}
-
 	c.Redirect(http.StatusFound, redirectURL)
-}
-
-func extractFrameOrigins(urls []string) []string {
-	seen := make(map[string]struct{})
-	var origins []string
-	for _, raw := range urls {
-		u, err := url.Parse(raw)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			continue
-		}
-		origin := u.Scheme + "://" + u.Host
-		if _, ok := seen[origin]; !ok {
-			seen[origin] = struct{}{}
-			origins = append(origins, origin)
-		}
-	}
-	if len(origins) == 0 {
-		return []string{"'none'"}
-	}
-	return origins
-}
-
-func buildLogoutHTML(urls []string, redirectURL string, nonce string) string {
-	var iframes strings.Builder
-	for _, u := range urls {
-		iframes.WriteString(fmt.Sprintf(`<iframe src="%s" class="hidden-frame"></iframe>`, html.EscapeString(u)))
-	}
-
-	return fmt.Sprintf(`<!DOCTYPE html>
-<html>
-<head>
-    <title>Logging out...</title>
-    <script nonce="%s">
-        setTimeout(function() {
-            window.location.href = %q;
-        }, 1000);
-    </script>
-    <style nonce="%s">
-        body { background: #0a0a0a; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-        .card { text-align: center; max-width: 400px; padding: 2rem; background: #121212; border: 1px solid #222; border-radius: 24px; box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
-        .spinner { margin: 0 auto 1.5rem; width: 50px; height: 50px; border: 3px solid rgba(255,255,255,0.1); border-top-color: #3b82f6; border-radius: 50%%; animation: spin 1s linear infinite; }
-        h2 { font-size: 1.5rem; font-weight: 800; margin: 0 0 0.5rem; letter-spacing: -0.025em; }
-        p { color: #a3a3a3; font-size: 0.95rem; line-height: 1.5; font-weight: 500; margin: 0; }
-        .hidden-frame { display: none; width: 0; height: 0; border: 0; }
-        @keyframes spin { to { transform: rotate(360deg); } }
-    </style>
-</head>
-<body>
-    <div class="card">
-        <div class="spinner"></div>
-        <h2>Signing out</h2>
-        <p>Logging you out of all connected applications safely...</p>
-    </div>
-    %s
-</body>
-</html>`, html.EscapeString(nonce), redirectURL, html.EscapeString(nonce), iframes.String())
 }
 
 // Discovery returns the OpenID Connect discovery document

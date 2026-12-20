@@ -67,7 +67,7 @@ type OIDCTokenRevoker interface {
 }
 
 type SingleLogoutHandler interface {
-	PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) ([]string, error)
+	PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) error
 }
 
 type Profile struct {
@@ -432,21 +432,14 @@ func (s *Service) SetSLOHandler(handler SingleLogoutHandler) {
 	s.sloHandler = handler
 }
 
-func (s *Service) Logout(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) ([]string, error) {
-	var frontChannelURLs []string
-	var err error
+func (s *Service) Logout(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) error {
 	if s.sloHandler != nil {
-		frontChannelURLs, err = s.sloHandler.PerformSingleLogout(ctx, sessionID)
-		if err != nil {
-			// Log error but proceed with revoking the session
+		if err := s.sloHandler.PerformSingleLogout(ctx, sessionID); err != nil {
+			// Proceed with revoking the session even if back-channel notification fails
 		}
 	}
 
-	if err := s.sessions.Revoke(ctx, userID, sessionID); err != nil {
-		return nil, err
-	}
-
-	return frontChannelURLs, nil
+	return s.sessions.Revoke(ctx, userID, sessionID)
 }
 
 func (s *Service) SendPasswordReset(ctx context.Context, emailAddr string) error {

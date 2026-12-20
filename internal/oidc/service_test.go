@@ -158,16 +158,6 @@ func TestBuildIDTokenClaimsScopes(t *testing.T) {
 	}
 }
 
-func TestBuildLogoutHTMLXSSAndNonce(t *testing.T) {
-	out := buildLogoutHTML([]string{`https://app.example.com/logout?a=1"><script>alert(1)</script>`}, "https://app.example.com", "nonce123")
-	if strings.Contains(out, `<script>alert(1)</script>`) {
-		t.Errorf("unescaped XSS payload found in logout HTML")
-	}
-	if !strings.Contains(out, `script nonce="nonce123"`) || !strings.Contains(out, `style nonce="nonce123"`) {
-		t.Errorf("expected CSP nonces on script and style tags")
-	}
-}
-
 func TestExtractEmailDomain(t *testing.T) {
 	if got := extractEmailDomain("Alice@DevClub.in"); got != "devclub.in" {
 		t.Errorf("got %q, want devclub.in", got)

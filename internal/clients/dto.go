@@ -10,7 +10,6 @@ type CreateClientRequest struct {
 	PostLogoutRedirectURIs []string `json:"post_logout_redirect_uris"`
 	AllowedOrigins         []string `json:"allowed_origins"`
 	AllowedDomains         []string `json:"allowed_domains"`
-	FrontChannelLogoutURI  *string  `json:"frontchannel_logout_uri"`
 	BackChannelLogoutURI   *string  `json:"backchannel_logout_uri"`
 }
 
@@ -22,7 +21,6 @@ type UpdateClientRequest struct {
 	PostLogoutRedirectURIs []string `json:"post_logout_redirect_uris"`
 	AllowedOrigins         []string `json:"allowed_origins"`
 	AllowedDomains         []string `json:"allowed_domains"`
-	FrontChannelLogoutURI  *string  `json:"frontchannel_logout_uri"`
 	BackChannelLogoutURI   *string  `json:"backchannel_logout_uri"`
 }
 
@@ -47,7 +45,6 @@ type ClientResponse struct {
 	PostLogoutRedirectURIs []string  `json:"post_logout_redirect_uris"`
 	AllowedOrigins         []string  `json:"allowed_origins"`
 	AllowedDomains         []string  `json:"allowed_domains"`
-	FrontChannelLogoutURI *string   `json:"frontchannel_logout_uri,omitempty"`
 	BackChannelLogoutURI  *string   `json:"backchannel_logout_uri,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
 	UpdatedAt             time.Time `json:"updated_at"`

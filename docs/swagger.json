@@ -4364,9 +4364,6 @@
                 "created_at": {
                     "type": "string"
                 },
-                "frontchannel_logout_uri": {
-                    "type": "string"
-                },
                 "id": {
                     "type": "string"
                 },
@@ -4416,9 +4413,6 @@
                     "type": "string"
                 },
                 "backchannel_logout_uri": {
-                    "type": "string"
-                },
-                "frontchannel_logout_uri": {
                     "type": "string"
                 },
                 "name": {
@@ -4523,9 +4517,6 @@
                     "type": "string"
                 },
                 "backchannel_logout_uri": {
-                    "type": "string"
-                },
-                "frontchannel_logout_uri": {
                     "type": "string"
                 },
                 "name": {

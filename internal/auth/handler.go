@@ -221,7 +221,7 @@ func (h *Handler) Logout(c *gin.Context) {
 	if ok1 && ok2 {
 		userID, _ := uuid.Parse(userIDStr.(string))
 		sessionID, _ := uuid.Parse(sessionIDStr.(string))
-		frontChannelURLs, err := h.service.Logout(c.Request.Context(), userID, sessionID)
+		err := h.service.Logout(c.Request.Context(), userID, sessionID)
 		if err == nil {
 			h.audit.Record(c.Request.Context(), audit.Event{
 				ActorUserID: &userID,
@@ -232,8 +232,7 @@ func (h *Handler) Logout(c *gin.Context) {
 			})
 			ClearAuthCookies(c, h.cfg)
 			httpx.Respond(c, http.StatusOK, gin.H{
-				"logged_out":               true,
-				"frontchannel_logout_urls": frontChannelURLs,
+				"logged_out": true,
 			})
 			return
 		}
