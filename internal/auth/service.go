@@ -25,12 +25,14 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
 	emailVerificationTTL    = 24 * time.Hour
 	passwordResetTTL        = 30 * time.Minute
 	maxMFAChallengeAttempts = 5
+	mfaTriggerCooldown      = 30 * time.Second
 )
 
 var (
@@ -40,12 +42,15 @@ var (
 	ErrPasswordAlreadySet = errors.New("password already set")
 	ErrMFARequired        = errors.New("mfa required")
 	ErrMFANotConfigured   = errors.New("mfa not configured")
+	ErrMFATriggerCooldown = errors.New("please wait before requesting another verification code")
+	ErrServiceUnavailable = errors.New("service temporarily unavailable")
 	ErrEmailNotVerified   = errors.New("email not verified")
 )
 
 type Service struct {
 	cfg               *config.Config
 	db                *pgxpool.Pool
+	redis             *redis.Client
 	usersRepo         *users.Repository
 	sessions          *sessions.Service
 	mfaRepo           *mfa.Repository
@@ -93,7 +98,7 @@ type LoginResult struct {
 	DeviceID    string
 }
 
-func NewService(cfg *config.Config, db *pgxpool.Pool, usersRepo *users.Repository, sessionsService *sessions.Service, mfaRepo *mfa.Repository, tokensRepo *tokens.Repository, outboxRepo *outbox.Repository, oauthLister OAuthProviderLister, clientConnections ClientConnectionStore, oidcTokens OIDCTokenRevoker, asynqClient *asynq.Client) (*Service, error) {
+func NewService(cfg *config.Config, db *pgxpool.Pool, redisClient *redis.Client, usersRepo *users.Repository, sessionsService *sessions.Service, mfaRepo *mfa.Repository, tokensRepo *tokens.Repository, outboxRepo *outbox.Repository, oauthLister OAuthProviderLister, clientConnections ClientConnectionStore, oidcTokens OIDCTokenRevoker, asynqClient *asynq.Client) (*Service, error) {
 	var key []byte
 	var err error
 	if cfg.TOTPEncryptionKey != "" {
@@ -106,6 +111,7 @@ func NewService(cfg *config.Config, db *pgxpool.Pool, usersRepo *users.Repositor
 	return &Service{
 		cfg:               cfg,
 		db:                db,
+		redis:             redisClient,
 		usersRepo:         usersRepo,
 		sessions:          sessionsService,
 		mfaRepo:           mfaRepo,
@@ -419,11 +425,17 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 	}, nil
 }
 
-func (s *Service) TriggerMFA(ctx context.Context, challengeToken string, factor string) error {
+func (s *Service) TriggerMFA(ctx context.Context, challengeToken string, factor string, cookieDeviceID string) error {
 	challengeHash := security.HashToken(challengeToken)
 	challenge, err := s.mfaRepo.FindChallengeByTokenHash(ctx, challengeHash)
 	if err != nil {
 		return ErrMFANotConfigured
+	}
+
+	if challenge.DeviceID != nil && *challenge.DeviceID != "" {
+		if cookieDeviceID == "" || subtle.ConstantTimeCompare([]byte(*challenge.DeviceID), []byte(cookieDeviceID)) != 1 {
+			return sessions.ErrDeviceMismatch
+		}
 	}
 
 	if challenge.ConsumedAt != nil || time.Now().After(challenge.ExpiresAt) || challenge.Attempts >= maxMFAChallengeAttempts {
@@ -432,6 +444,20 @@ func (s *Service) TriggerMFA(ctx context.Context, challengeToken string, factor 
 
 	if factor != "email" {
 		return errors.New("unsupported factor trigger")
+	}
+	if !containsFactor(challenge.RequiredFactors, "email") {
+		return ErrMFANotConfigured
+	}
+
+	if s.redis != nil {
+		cooldownKey := fmt.Sprintf("mfa:trigger:cooldown:%s", challenge.ID.String())
+		acquired, err := s.redis.SetNX(ctx, cooldownKey, "1", mfaTriggerCooldown).Result()
+		if err != nil {
+			return ErrServiceUnavailable
+		}
+		if !acquired {
+			return ErrMFATriggerCooldown
+		}
 	}
 
 	user, err := s.usersRepo.FindByID(ctx, challenge.UserID)
@@ -445,8 +471,7 @@ func (s *Service) TriggerMFA(ctx context.Context, challengeToken string, factor 
 	}
 
 	hash := security.HashToken(code + ":" + challengeToken)
-	expiresAt := time.Now().Add(s.cfg.EmailOTPTTL)
-	if err := s.mfaRepo.UpdateEmailCode(ctx, challenge.ID, hash, expiresAt); err != nil {
+	if err := s.mfaRepo.UpdateEmailCode(ctx, challenge.ID, hash); err != nil {
 		return err
 	}
 
@@ -537,10 +562,19 @@ func (s *Service) ResetPassword(ctx context.Context, token string, newPassword s
 		return err
 	}
 
-	return s.usersRepo.SetPassword(ctx, userID, passwordHash, true)
+	if err := s.usersRepo.SetPassword(ctx, userID, passwordHash, true); err != nil {
+		return err
+	}
+
+	if revokedIDs, err := s.sessions.RevokeAll(ctx, userID); err == nil && s.sloHandler != nil {
+		for _, sid := range revokedIDs {
+			_ = s.sloHandler.PerformSingleLogout(ctx, sid)
+		}
+	}
+	return nil
 }
 
-func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, current string, next string) error {
+func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, currentSessionID uuid.UUID, current string, next string) error {
 	if err := security.ValidatePassword(next); err != nil {
 		return err
 	}
@@ -559,7 +593,22 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, current 
 	if err != nil {
 		return err
 	}
-	return s.usersRepo.SetPassword(ctx, userID, passwordHash, true)
+	if err := s.usersRepo.SetPassword(ctx, userID, passwordHash, true); err != nil {
+		return err
+	}
+
+	var revokedIDs []uuid.UUID
+	if currentSessionID != uuid.Nil {
+		revokedIDs, err = s.sessions.RevokeAllExcept(ctx, userID, currentSessionID)
+	} else {
+		revokedIDs, err = s.sessions.RevokeAll(ctx, userID)
+	}
+	if err == nil && s.sloHandler != nil {
+		for _, sid := range revokedIDs {
+			_ = s.sloHandler.PerformSingleLogout(ctx, sid)
+		}
+	}
+	return nil
 }
 
 func (s *Service) SetPassword(ctx context.Context, userID uuid.UUID, password string) error {

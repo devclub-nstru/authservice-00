@@ -413,36 +413,44 @@ func (s *Service) fetchGitHubUser(ctx context.Context, token *oauth2.Token) (*Pr
 		return nil, err
 	}
 
-	email := gu.Email
-	verified := false
+	// Always fetch /user/emails instead of trusting gu.Email (the public profile email),
+	// which GitHub does not guarantee is verified or primary.
+	emailReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user/emails", nil)
+	if err != nil {
+		return nil, err
+	}
+	emailResp, err := client.Do(emailReq)
+	if err != nil {
+		return nil, err
+	}
+	defer emailResp.Body.Close()
+
+	if emailResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("github emails returned status %d", emailResp.StatusCode)
+	}
+
+	var emails []githubEmail
+	if err := json.NewDecoder(emailResp.Body).Decode(&emails); err != nil {
+		return nil, err
+	}
+
+	var email string
+	var verified bool
+	for _, e := range emails {
+		if e.Primary {
+			email = e.Email
+			verified = e.Verified
+			break
+		}
+	}
 	if email == "" {
-		emailReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user/emails", nil)
-		if err != nil {
-			return nil, err
-		}
-		emailResp, err := client.Do(emailReq)
-		if err != nil {
-			return nil, err
-		}
-		defer emailResp.Body.Close()
-
-		if emailResp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("github emails returned status %d", emailResp.StatusCode)
-		}
-
-		var emails []githubEmail
-		if err := json.NewDecoder(emailResp.Body).Decode(&emails); err != nil {
-			return nil, err
-		}
 		for _, e := range emails {
-			if e.Primary {
+			if e.Verified {
 				email = e.Email
-				verified = e.Verified
+				verified = true
 				break
 			}
 		}
-	} else {
-		verified = true
 	}
 
 	return &ProviderUser{

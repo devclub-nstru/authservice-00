@@ -279,6 +279,14 @@ func (s *Service) Revoke(ctx context.Context, userID uuid.UUID, sessionID uuid.U
 	return s.repo.RevokeByID(ctx, userID, sessionID)
 }
 
+func (s *Service) RevokeAll(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
+	return s.repo.RevokeAllByUser(ctx, userID)
+}
+
+func (s *Service) RevokeAllExcept(ctx context.Context, userID uuid.UUID, keepSessionID uuid.UUID) ([]uuid.UUID, error) {
+	return s.repo.RevokeAllByUserExcept(ctx, userID, keepSessionID)
+}
+
 func (s *Service) RevokeByToken(ctx context.Context, token string) error {
 	hash := security.HashToken(token)
 	return s.repo.RevokeByTokenHash(ctx, hash)

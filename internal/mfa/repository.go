@@ -151,12 +151,12 @@ func (r *Repository) IncrementChallengeAttempts(ctx context.Context, challengeID
 	return attempts, nil
 }
 
-func (r *Repository) UpdateEmailCode(ctx context.Context, challengeID uuid.UUID, codeHash string, expiresAt time.Time) error {
+func (r *Repository) UpdateEmailCode(ctx context.Context, challengeID uuid.UUID, codeHash string) error {
 	query := `
 		UPDATE mfa_challenges
-		SET email_code_hash = $2, expires_at = $3
-		WHERE id = $1`
-	_, err := r.db.Exec(ctx, query, challengeID, codeHash, expiresAt)
+		SET email_code_hash = $2
+		WHERE id = $1 AND consumed_at IS NULL AND expires_at > NOW()`
+	_, err := r.db.Exec(ctx, query, challengeID, codeHash)
 	return err
 }
 

@@ -119,6 +119,50 @@ func (r *Repository) RevokeByID(ctx context.Context, userID uuid.UUID, sessionID
 	return err
 }
 
+func (r *Repository) RevokeAllByUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.db.Query(ctx, `
+		UPDATE sessions
+		SET revoked_at = $2, is_active = false
+		WHERE user_id = $1 AND is_active = true
+		RETURNING id`, userID, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (r *Repository) RevokeAllByUserExcept(ctx context.Context, userID uuid.UUID, keepSessionID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.db.Query(ctx, `
+		UPDATE sessions
+		SET revoked_at = $3, is_active = false
+		WHERE user_id = $1 AND id <> $2 AND is_active = true
+		RETURNING id`, userID, keepSessionID, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (r *Repository) UpdateLastSeen(ctx context.Context, sessionID uuid.UUID) error {
 	query := `UPDATE sessions SET last_seen_at = $2 WHERE id = $1`
 	_, err := r.db.Exec(ctx, query, sessionID, time.Now())

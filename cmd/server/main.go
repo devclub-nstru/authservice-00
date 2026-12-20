@@ -80,7 +80,7 @@ func main() {
 	auditHandler := audit.NewHandler(auditService)
 
 	oauthService := oauth.NewService(cfg, oauthRepo, usersRepo, redisClient)
-	authService, err := auth.NewService(cfg, pool, usersRepo, sessionsService, mfaRepo, tokensRepo, outboxRepo, oauthService, clientsRepo, oidcRepo, asynqClient)
+	authService, err := auth.NewService(cfg, pool, redisClient, usersRepo, sessionsService, mfaRepo, tokensRepo, outboxRepo, oauthService, clientsRepo, oidcRepo, asynqClient)
 	if err != nil {
 		log.Fatal("Unable to initialize auth service:", err)
 	}

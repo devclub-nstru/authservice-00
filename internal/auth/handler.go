@@ -171,7 +171,11 @@ func (h *Handler) TriggerMFA(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.TriggerMFA(c.Request.Context(), req.ChallengeToken, req.Factor); err != nil {
+	cookieDeviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	if err := h.service.TriggerMFA(c.Request.Context(), req.ChallengeToken, req.Factor, cookieDeviceID); err != nil {
+		if err == sessions.ErrDeviceMismatch {
+			ClearAuthCookies(c, h.cfg)
+		}
 		h.handleError(c, err)
 		return
 	}
@@ -319,7 +323,14 @@ func (h *Handler) PasswordChange(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.ChangePassword(c.Request.Context(), userID, req.CurrentPassword, req.NewPassword); err != nil {
+	var currentSessionID uuid.UUID
+	if sidVal, ok := c.Get(ctxkeys.SessionIDKey); ok {
+		if parsed, err := uuid.Parse(sidVal.(string)); err == nil {
+			currentSessionID = parsed
+		}
+	}
+
+	if err := h.service.ChangePassword(c.Request.Context(), userID, currentSessionID, req.CurrentPassword, req.NewPassword); err != nil {
 		h.handleError(c, err)
 		return
 	}
@@ -536,6 +547,10 @@ func (h *Handler) handleError(c *gin.Context, err error) {
 		httpx.RespondError(c, http.StatusForbidden, "email_not_verified", err.Error(), nil)
 	case ErrMFANotConfigured:
 		httpx.RespondError(c, http.StatusBadRequest, "mfa_not_configured", err.Error(), nil)
+	case ErrMFATriggerCooldown:
+		httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", err.Error(), nil)
+	case ErrServiceUnavailable:
+		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", err.Error(), nil)
 	case mfa.ErrInvalidCode:
 		httpx.RespondError(c, http.StatusBadRequest, "mfa_invalid_code", err.Error(), nil)
 	case tokens.ErrTokenInvalid:
