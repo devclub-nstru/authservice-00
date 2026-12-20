@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
@@ -36,12 +37,17 @@ type ProviderUser struct {
 	AvatarURL      string
 }
 
+type UserCreatedHook interface {
+	OnUserCreated(ctx context.Context, userID uuid.UUID, email string) error
+}
+
 type Service struct {
-	cfg       *config.Config
-	repo      *Repository
-	usersRepo *users.Repository
-	redis     *redis.Client
-	client    *http.Client
+	cfg         *config.Config
+	repo        *Repository
+	usersRepo   *users.Repository
+	userCreated UserCreatedHook
+	redis       *redis.Client
+	client      *http.Client
 }
 
 type CallbackResult struct {
@@ -53,13 +59,14 @@ type CallbackResult struct {
 	TransactionID string
 }
 
-func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repository, redisClient *redis.Client) *Service {
+func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repository, redisClient *redis.Client, userCreated UserCreatedHook) *Service {
 	return &Service{
-		cfg:       cfg,
-		repo:      repo,
-		usersRepo: usersRepo,
-		redis:     redisClient,
-		client:    &http.Client{Timeout: 10 * time.Second},
+		cfg:         cfg,
+		repo:        repo,
+		usersRepo:   usersRepo,
+		userCreated: userCreated,
+		redis:       redisClient,
+		client:      &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
@@ -242,6 +249,12 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 	})
 	if err != nil {
 		return nil, false, err
+	}
+
+	if s.userCreated != nil {
+		if err := s.userCreated.OnUserCreated(ctx, newUser.ID, newUser.Email); err != nil {
+			log.Printf("oauth loginOrCreate: failed to bind pending user assignments for %s: %v", newUser.ID, err)
+		}
 	}
 
 	return newUser, true, nil

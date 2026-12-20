@@ -133,6 +133,39 @@ func (r *Repository) RevokeTokensByUserAndClient(ctx context.Context, userID uui
 	return err
 }
 
+func (r *Repository) ListActiveClientIDsBySession(ctx context.Context, sessionID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT client_id
+		FROM oidc_tokens
+		WHERE session_id = $1 AND revoked_at IS NULL`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var clientIDs []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		clientIDs = append(clientIDs, id)
+	}
+	return clientIDs, rows.Err()
+}
+
+func (r *Repository) RevokeTokensBySession(ctx context.Context, sessionID uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE oidc_tokens
+		SET revoked_at = $2
+		WHERE session_id = $1 AND revoked_at IS NULL`,
+		sessionID, time.Now(),
+	)
+	return err
+}
+
 // IsSessionActive checks if the linked platform session is active and unexpired
 // (used during initial authorization code exchange).
 func (r *Repository) IsSessionActive(ctx context.Context, sessionID uuid.UUID) (bool, error) {

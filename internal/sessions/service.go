@@ -3,13 +3,17 @@ package sessions
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"kael/internal/config"
+	"kael/internal/outbox"
+	"kael/internal/ques"
 	"kael/internal/security"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 const lastSeenUpdateInterval = 2 * time.Minute
@@ -31,14 +35,15 @@ type TokenPair struct {
 }
 
 type Service struct {
-	repo    *Repository
-	cfg     *config.Config
-	keyRing *KeyRing
+	repo       *Repository
+	cfg        *config.Config
+	outboxRepo *outbox.Repository
+	keyRing    *KeyRing
 }
 
-func NewService(repo *Repository, cfg *config.Config) *Service {
+func NewService(repo *Repository, cfg *config.Config, outboxRepo *outbox.Repository) *Service {
 	kr, _ := NewKeyRing(cfg.AuthTokenSecret, cfg.AuthTokenPreviousSecrets)
-	return &Service{repo: repo, cfg: cfg, keyRing: kr}
+	return &Service{repo: repo, cfg: cfg, outboxRepo: outboxRepo, keyRing: kr}
 }
 
 func (s *Service) Create(ctx context.Context, userID uuid.UUID, deviceID string, ipAddress string, userAgent string) (*Session, *TokenPair, error) {
@@ -276,20 +281,80 @@ func (s *Service) mintTokenPair(userID uuid.UUID, sessionID uuid.UUID, deviceID 
 }
 
 func (s *Service) Revoke(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) error {
-	return s.repo.RevokeByID(ctx, userID, sessionID)
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	revoked, err := s.repo.RevokeByIDTx(ctx, tx, userID, sessionID, time.Now())
+	if err != nil {
+		return err
+	}
+	if revoked {
+		if err := s.enqueueSessionRevokedTx(ctx, tx, userID, sessionID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
-func (s *Service) RevokeAll(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
-	return s.repo.RevokeAllByUser(ctx, userID)
+func (s *Service) RevokeAll(ctx context.Context, userID uuid.UUID) error {
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	ids, err := s.repo.RevokeAllByUserTx(ctx, tx, userID, time.Now())
+	if err != nil {
+		return err
+	}
+	for _, sid := range ids {
+		if err := s.enqueueSessionRevokedTx(ctx, tx, userID, sid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
-func (s *Service) RevokeAllExcept(ctx context.Context, userID uuid.UUID, keepSessionID uuid.UUID) ([]uuid.UUID, error) {
-	return s.repo.RevokeAllByUserExcept(ctx, userID, keepSessionID)
+func (s *Service) RevokeAllExcept(ctx context.Context, userID uuid.UUID, keepSessionID uuid.UUID) error {
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	ids, err := s.repo.RevokeAllByUserExceptTx(ctx, tx, userID, keepSessionID, time.Now())
+	if err != nil {
+		return err
+	}
+	for _, sid := range ids {
+		if err := s.enqueueSessionRevokedTx(ctx, tx, userID, sid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
-func (s *Service) RevokeByToken(ctx context.Context, token string) error {
-	hash := security.HashToken(token)
-	return s.repo.RevokeByTokenHash(ctx, hash)
+func (s *Service) enqueueSessionRevokedTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, sessionID uuid.UUID) error {
+	if s.outboxRepo == nil {
+		return nil
+	}
+	payload, err := json.Marshal(ques.SessionRevokedPayload{
+		UserID:    userID.String(),
+		SessionID: sessionID.String(),
+	})
+	if err != nil {
+		return err
+	}
+	return s.outboxRepo.InsertTx(ctx, tx, ques.TaskSessionRevoked, ques.QueueDefault, payload)
 }
 
 func (s *Service) List(ctx context.Context, userID uuid.UUID) ([]Session, error) {

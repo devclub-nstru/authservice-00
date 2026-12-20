@@ -43,9 +43,6 @@ func (r *Repository) createWith(ctx context.Context, q queryExecer, params Creat
 		return nil, err
 	}
 
-	// Auto-bind any pending RBAC group assignments created before the user registered
-	_, _ = q.Exec(ctx, `UPDATE client_user_permission_groups SET user_id = $1 WHERE email = $2 AND user_id IS NULL`, user.ID, user.Email)
-
 	return user, nil
 }
 

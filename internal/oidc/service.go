@@ -1004,56 +1004,25 @@ func verifyPKCE(challenge string, verifier string) bool {
 	return computed == challenge
 }
 
-func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) error {
-	rows, err := s.repo.db.Query(ctx, `
-		SELECT DISTINCT client_id
-		FROM oidc_tokens
-		WHERE session_id = $1 AND revoked_at IS NULL`,
-		sessionID,
-	)
+func (s *Service) PerformSingleLogout(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) error {
+	clientIDs, err := s.repo.ListActiveClientIDsBySession(ctx, sessionID)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 
-	var clientIDs []uuid.UUID
-	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
-			return err
+	for _, clientID := range clientIDs {
+		client, err := s.clientRepo.FindByID(ctx, clientID)
+		if err != nil {
+			log.Printf("oidc single logout: failed to load client %s: %v", clientID, err)
+			continue
 		}
-		clientIDs = append(clientIDs, id)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
 
-	if len(clientIDs) > 0 {
-		var userID uuid.UUID
-		if err := s.repo.db.QueryRow(ctx, `SELECT user_id FROM sessions WHERE id = $1`, sessionID).Scan(&userID); err != nil {
-			log.Printf("oidc single logout: failed to load user_id for session %s: %v", sessionID, err)
-		} else {
-			for _, clientID := range clientIDs {
-				client, err := s.clientRepo.FindByID(ctx, clientID)
-				if err != nil {
-					log.Printf("oidc single logout: failed to load client %s: %v", clientID, err)
-					continue
-				}
-
-				if client.BackChannelLogoutURI != nil && *client.BackChannelLogoutURI != "" {
-					s.enqueueBackChannelLogout(ctx, client.ClientID, *client.BackChannelLogoutURI, userID, sessionID)
-				}
-			}
+		if client.BackChannelLogoutURI != nil && *client.BackChannelLogoutURI != "" {
+			s.enqueueBackChannelLogout(ctx, client.ClientID, *client.BackChannelLogoutURI, userID, sessionID)
 		}
 	}
 
-	_, err = s.repo.db.Exec(ctx, `
-		UPDATE oidc_tokens
-		SET revoked_at = $2
-		WHERE session_id = $1 AND revoked_at IS NULL`,
-		sessionID, time.Now(),
-	)
-	return err
+	return s.repo.RevokeTokensBySession(ctx, sessionID)
 }
 
 func (s *Service) enqueueBackChannelLogout(ctx context.Context, clientID string, backChannelURI string, userID uuid.UUID, sessionID uuid.UUID) {

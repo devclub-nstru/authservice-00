@@ -31,7 +31,7 @@ func testAuthConfig() *config.Config {
 func TestRequireSessionMissingCookies(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := testAuthConfig()
-	svc := sessions.NewService(nil, cfg)
+	svc := sessions.NewService(nil, cfg, nil)
 
 	r := gin.New()
 	r.GET("/protected", RequireSession(cfg, svc), func(c *gin.Context) {
@@ -50,7 +50,7 @@ func TestRequireSessionMissingCookies(t *testing.T) {
 func TestRequireSessionDeviceMismatchClearsAuthCookiesOnly(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := testAuthConfig()
-	svc := sessions.NewService(nil, cfg)
+	svc := sessions.NewService(nil, cfg, nil)
 
 	now := time.Now()
 	accessToken, err := sessions.SignToken([]byte(cfg.AuthTokenSecret), sessions.TokenClaims{
@@ -118,7 +118,7 @@ func TestRequireSessionDeviceMismatchClearsAuthCookiesOnly(t *testing.T) {
 func TestRequireSessionExpiredAccessTokenDoesNotClearRefreshCookie(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := testAuthConfig()
-	svc := sessions.NewService(nil, cfg)
+	svc := sessions.NewService(nil, cfg, nil)
 
 	now := time.Now()
 	expiredAccess, err := sessions.SignToken([]byte(cfg.AuthTokenSecret), sessions.TokenClaims{

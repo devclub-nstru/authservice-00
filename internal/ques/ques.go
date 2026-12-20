@@ -20,10 +20,18 @@ const (
 	TaskPasswordReset         = "email:password_reset"
 	TaskEmailOTP              = "email:otp"
 	TaskOIDCBackChannelLogout = "oidc:backchannel_logout"
+	TaskSessionRevoked        = "session:revoked"
 
 	TaskCleanupFast  = "cleanup:fast"
 	TaskCleanupDaily = "cleanup:daily"
 )
+
+// SessionRevokedPayload is the durable outbox/queue contract emitted whenever
+// a user session is explicitly revoked.
+type SessionRevokedPayload struct {
+	UserID    string `json:"user_id"`
+	SessionID string `json:"session_id"`
+}
 
 func RedisClientOpt(cfg *config.Config) (asynq.RedisClientOpt, error) {
 	if cfg.RedisURL != "" {

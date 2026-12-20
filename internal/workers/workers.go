@@ -7,11 +7,13 @@ import (
 	"time"
 
 	"kael/internal/cleanup"
+	"kael/internal/clients"
 	"kael/internal/config"
 	"kael/internal/email"
 	"kael/internal/oidc"
 	"kael/internal/outbox"
 	"kael/internal/ques"
+	"kael/internal/users"
 
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -72,6 +74,11 @@ func Run(cfg *config.Config, mailer *email.Client, pool *pgxpool.Pool) error {
 	}()
 	log.Println("Outbox relay started")
 
+	oidcService, err := oidc.NewService(cfg, oidc.NewRepository(pool), clients.NewRepository(pool), users.NewRepository(pool), asynqClient)
+	if err != nil {
+		return fmt.Errorf("failed to initialize OIDC service for worker: %w", err)
+	}
+
 	mux := asynq.NewServeMux()
 	emailConsumer := email.NewConsumer(mailer)
 	emailConsumer.Register(mux)
@@ -81,6 +88,9 @@ func Run(cfg *config.Config, mailer *email.Client, pool *pgxpool.Pool) error {
 
 	backChannelLogoutConsumer := oidc.NewBackChannelLogoutConsumer()
 	backChannelLogoutConsumer.Register(mux)
+
+	sessionRevokedConsumer := oidc.NewSessionRevokedConsumer(oidcService)
+	sessionRevokedConsumer.Register(mux)
 
 	return server.Run(mux)
 }

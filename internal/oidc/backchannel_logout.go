@@ -13,6 +13,7 @@ import (
 
 	"kael/internal/ques"
 
+	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 )
 
@@ -80,4 +81,34 @@ func (c *BackChannelLogoutConsumer) handleBackChannelLogout(ctx context.Context,
 
 	log.Printf("oidc backchannel logout permanently rejected for client %s with status %d", payload.ClientID, resp.StatusCode)
 	return fmt.Errorf("backchannel logout for client %s returned status %d: %w", payload.ClientID, resp.StatusCode, asynq.SkipRetry)
+}
+
+// SessionRevokedConsumer handles durable session:revoked outbox events by
+// revoking linked OIDC tokens and enqueueing back-channel logout deliveries.
+type SessionRevokedConsumer struct {
+	oidcService *Service
+}
+
+func NewSessionRevokedConsumer(oidcService *Service) *SessionRevokedConsumer {
+	return &SessionRevokedConsumer{oidcService: oidcService}
+}
+
+func (c *SessionRevokedConsumer) Register(mux *asynq.ServeMux) {
+	mux.HandleFunc(ques.TaskSessionRevoked, c.handleSessionRevoked)
+}
+
+func (c *SessionRevokedConsumer) handleSessionRevoked(ctx context.Context, task *asynq.Task) error {
+	var payload ques.SessionRevokedPayload
+	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
+		return fmt.Errorf("invalid session revoked payload: %w: %v", asynq.SkipRetry, err)
+	}
+	userID, err := uuid.Parse(payload.UserID)
+	if err != nil {
+		return fmt.Errorf("invalid user_id in session revoked payload: %w: %v", asynq.SkipRetry, err)
+	}
+	sessionID, err := uuid.Parse(payload.SessionID)
+	if err != nil {
+		return fmt.Errorf("invalid session_id in session revoked payload: %w: %v", asynq.SkipRetry, err)
+	}
+	return c.oidcService.PerformSingleLogout(ctx, userID, sessionID)
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"time"
 
+	"kael/internal/config"
 	"kael/internal/ctxkeys"
 	"kael/internal/httpx"
 
@@ -13,10 +14,11 @@ import (
 
 type Handler struct {
 	service *Service
+	cfg     *config.Config
 }
 
-func NewHandler(service *Service) *Handler {
-	return &Handler{service: service}
+func NewHandler(service *Service, cfg *config.Config) *Handler {
+	return &Handler{service: service, cfg: cfg}
 }
 
 // List returns all active sessions for the user
@@ -88,6 +90,12 @@ func (h *Handler) Revoke(c *gin.Context) {
 	if err := h.service.Revoke(c.Request.Context(), userID, sessionID); err != nil {
 		httpx.RespondError(c, http.StatusInternalServerError, "session_revoke_failed", err.Error(), nil)
 		return
+	}
+
+	if currentSessionID, ok := c.Get(ctxkeys.SessionIDKey); ok {
+		if currentSessionIDStr, ok := currentSessionID.(string); ok && currentSessionIDStr == sessionID.String() {
+			ClearAuthCookies(c, h.cfg)
+		}
 	}
 
 	httpx.Respond(c, http.StatusOK, gin.H{"revoked_at": time.Now()})

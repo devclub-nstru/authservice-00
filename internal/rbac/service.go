@@ -140,7 +140,12 @@ func (s *Service) UnassignUserGroup(ctx context.Context, clientID uuid.UUID, req
 		return fmt.Errorf("%w: group_id or group_name required", ErrInvalidRequest)
 	}
 
-	return s.repo.UnassignUserGroup(ctx, clientID, req.Email, groupID)
+	var targetUserID *uuid.UUID
+	if user, err := s.usersRepo.FindByEmail(ctx, req.Email); err == nil && user != nil {
+		targetUserID = &user.ID
+	}
+
+	return s.repo.UnassignUserGroup(ctx, clientID, req.Email, targetUserID, groupID)
 }
 
 func (s *Service) GetUserPermissions(ctx context.Context, clientID uuid.UUID, email string) (*UserPermissionsResult, error) {
@@ -157,7 +162,18 @@ func (s *Service) GetUserPermissions(ctx context.Context, clientID uuid.UUID, em
 	return s.repo.GetUserPermissions(ctx, clientID, email, targetUserID)
 }
 
-// BindPendingUserAssignments should be called whenever a new user is created in authservice
+// BindPendingUserAssignments binds pre-registration RBAC group assignments to a newly created user.
 func (s *Service) BindPendingUserAssignments(ctx context.Context, userID uuid.UUID, email string) (int64, error) {
 	return s.repo.BindPendingUserAssignments(ctx, userID, email)
+}
+
+// OnUserCreated satisfies the user-lifecycle sync seam for auth/oauth registration.
+func (s *Service) OnUserCreated(ctx context.Context, userID uuid.UUID, email string) error {
+	_, err := s.repo.BindPendingUserAssignments(ctx, userID, email)
+	return err
+}
+
+// OnUserEmailChanged reconciles RBAC group assignments when a user confirms a new email address.
+func (s *Service) OnUserEmailChanged(ctx context.Context, userID uuid.UUID, newEmail string) error {
+	return s.repo.SyncUserEmail(ctx, userID, newEmail)
 }

@@ -110,21 +110,24 @@ func (r *Repository) ListByUser(ctx context.Context, userID uuid.UUID) ([]Sessio
 	return sessions, rows.Err()
 }
 
-func (r *Repository) RevokeByID(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) error {
+func (r *Repository) RevokeByIDTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, sessionID uuid.UUID, now time.Time) (bool, error) {
 	query := `
 		UPDATE sessions
 		SET revoked_at = $3, is_active = false
-		WHERE id = $1 AND user_id = $2`
-	_, err := r.db.Exec(ctx, query, sessionID, userID, time.Now())
-	return err
+		WHERE id = $1 AND user_id = $2 AND is_active = true`
+	tag, err := tx.Exec(ctx, query, sessionID, userID, now)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
-func (r *Repository) RevokeAllByUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
-	rows, err := r.db.Query(ctx, `
+func (r *Repository) RevokeAllByUserTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, now time.Time) ([]uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `
 		UPDATE sessions
 		SET revoked_at = $2, is_active = false
 		WHERE user_id = $1 AND is_active = true
-		RETURNING id`, userID, time.Now())
+		RETURNING id`, userID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -141,12 +144,12 @@ func (r *Repository) RevokeAllByUser(ctx context.Context, userID uuid.UUID) ([]u
 	return ids, rows.Err()
 }
 
-func (r *Repository) RevokeAllByUserExcept(ctx context.Context, userID uuid.UUID, keepSessionID uuid.UUID) ([]uuid.UUID, error) {
-	rows, err := r.db.Query(ctx, `
+func (r *Repository) RevokeAllByUserExceptTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, keepSessionID uuid.UUID, now time.Time) ([]uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `
 		UPDATE sessions
 		SET revoked_at = $3, is_active = false
 		WHERE user_id = $1 AND id <> $2 AND is_active = true
-		RETURNING id`, userID, keepSessionID, time.Now())
+		RETURNING id`, userID, keepSessionID, now)
 	if err != nil {
 		return nil, err
 	}

@@ -339,8 +339,21 @@ func (r *Repository) AssignUserGroup(ctx context.Context, clientID uuid.UUID, em
 	return &upg, nil
 }
 
-func (r *Repository) UnassignUserGroup(ctx context.Context, clientID uuid.UUID, email string, groupID uuid.UUID) error {
-	res, err := r.db.Exec(ctx, `DELETE FROM client_user_permission_groups WHERE client_id = $1 AND email = $2 AND group_id = $3`, clientID, email, groupID)
+func (r *Repository) UnassignUserGroup(ctx context.Context, clientID uuid.UUID, email string, userID *uuid.UUID, groupID uuid.UUID) error {
+	var queryUserID interface{}
+	if userID != nil {
+		queryUserID = *userID
+	} else {
+		queryUserID = nil
+	}
+
+	res, err := r.db.Exec(ctx, `
+		DELETE FROM client_user_permission_groups
+		WHERE client_id = $1
+		  AND group_id = $2
+		  AND (email = $3 OR ($4::uuid IS NOT NULL AND user_id = $4::uuid))`,
+		clientID, groupID, email, queryUserID,
+	)
 	if err != nil {
 		return err
 	}
@@ -348,6 +361,55 @@ func (r *Repository) UnassignUserGroup(ctx context.Context, clientID uuid.UUID, 
 		return ErrAssignmentNotFound
 	}
 	return nil
+}
+
+// SyncUserEmail atomically reconciles a user's RBAC group assignments when their
+// email changes: drops conflicting pending rows for the new email, updates bound
+// rows to the new email, and binds any remaining pending rows for the new email.
+func (r *Repository) SyncUserEmail(ctx context.Context, userID uuid.UUID, newEmail string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	// 1. Remove pending assignments for newEmail that collide with groups the user already holds.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM client_user_permission_groups pending
+		USING client_user_permission_groups existing
+		WHERE pending.user_id IS NULL
+		  AND pending.email = $2
+		  AND existing.user_id = $1
+		  AND pending.client_id = existing.client_id
+		  AND pending.group_id = existing.group_id`,
+		userID, newEmail,
+	); err != nil {
+		return err
+	}
+
+	// 2. Update the email column on all rows already bound to userID.
+	if _, err := tx.Exec(ctx, `
+		UPDATE client_user_permission_groups
+		SET email = $2
+		WHERE user_id = $1`,
+		userID, newEmail,
+	); err != nil {
+		return err
+	}
+
+	// 3. Bind any remaining non-conflicting pending assignments for newEmail.
+	if _, err := tx.Exec(ctx, `
+		UPDATE client_user_permission_groups
+		SET user_id = $1
+		WHERE email = $2 AND user_id IS NULL`,
+		userID, newEmail,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
 }
 
 // BindPendingUserAssignments links all pending email assignments across ALL clients to the newly created user_id
@@ -373,7 +435,7 @@ func (r *Repository) GetUserPermissions(ctx context.Context, clientID uuid.UUID,
 	}
 
 	queryGroups := `
-		SELECT g.id, g.client_id, g.name, g.description, g.created_at, g.updated_at
+		SELECT DISTINCT g.id, g.client_id, g.name, g.description, g.created_at, g.updated_at
 		FROM client_user_permission_groups upg
 		JOIN client_permission_groups g ON upg.group_id = g.id
 		WHERE upg.client_id = $1 AND (upg.email = $2 OR (upg.user_id IS NOT NULL AND upg.user_id = $3))`

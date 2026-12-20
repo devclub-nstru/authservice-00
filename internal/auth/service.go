@@ -2,10 +2,9 @@ package auth
 
 import (
 	"context"
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -13,26 +12,19 @@ import (
 	"kael/internal/config"
 	"kael/internal/email"
 	"kael/internal/mfa"
-	"kael/internal/outbox"
 	"kael/internal/ques"
 	"kael/internal/security"
 	"kael/internal/sessions"
-	"kael/internal/tokens"
 	"kael/internal/users"
 
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
-	emailVerificationTTL    = 24 * time.Hour
-	passwordResetTTL        = 30 * time.Minute
-	maxMFAChallengeAttempts = 5
-	mfaTriggerCooldown      = 30 * time.Second
+	emailVerificationTTL = 24 * time.Hour
+	passwordResetTTL     = 30 * time.Minute
 )
 
 var (
@@ -47,21 +39,78 @@ var (
 	ErrEmailNotVerified   = errors.New("email not verified")
 )
 
+type UserStore interface {
+	FindByEmail(ctx context.Context, email string) (*users.User, error)
+	FindByID(ctx context.Context, id uuid.UUID) (*users.User, error)
+	VerifyEmail(ctx context.Context, userID uuid.UUID) error
+	SetPendingEmail(ctx context.Context, userID uuid.UUID, pendingEmail string) error
+	ConfirmPendingEmail(ctx context.Context, userID uuid.UUID, newEmail string) error
+	SetPassword(ctx context.Context, userID uuid.UUID, hash string, enabled bool) error
+	UpdateLastLogin(ctx context.Context, userID uuid.UUID) error
+}
+
+type SignupStore interface {
+	CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyHash string, verifyExpires time.Time, emailPayload email.TaskPayload) (*users.User, error)
+}
+
+type SessionManager interface {
+	Create(ctx context.Context, userID uuid.UUID, deviceID string, ipAddress string, userAgent string) (*sessions.Session, *sessions.TokenPair, error)
+	ValidateAndRotateRefresh(ctx context.Context, refreshToken string, cookieDeviceID string) (*sessions.Session, *sessions.TokenPair, error)
+	Revoke(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) error
+	RevokeAll(ctx context.Context, userID uuid.UUID) error
+	RevokeAllExcept(ctx context.Context, userID uuid.UUID, keepSessionID uuid.UUID) error
+}
+
+type TokenStore interface {
+	CreateEmailVerification(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error
+	CreateEmailChangeVerification(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time) error
+	ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, *string, error)
+	CreatePasswordReset(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error
+	ConsumePasswordReset(ctx context.Context, tokenHash string) (uuid.UUID, error)
+}
+
+type EmailEnqueuer interface {
+	Enqueue(ctx context.Context, taskType string, payload email.TaskPayload) error
+}
+
+type MFAService interface {
+	ListEnabledMethods(ctx context.Context, userID uuid.UUID) ([]string, error)
+	StartChallenge(ctx context.Context, userID uuid.UUID, userEmail string, deviceID string, ipAddress string, userAgent string) (*mfa.ChallengeStartResult, error)
+	VerifyChallenge(ctx context.Context, challengeToken string, factor string, code string, cookieDeviceID string) (*mfa.ChallengeVerifyResult, error)
+	TriggerChallenge(ctx context.Context, challengeToken string, factor string, cookieDeviceID string) error
+}
+
+type Deps struct {
+	Config            *config.Config
+	Users             UserStore
+	Signup            SignupStore
+	Sessions          SessionManager
+	MFA               MFAService
+	Tokens            TokenStore
+	Email             EmailEnqueuer
+	OAuthLister       OAuthProviderLister
+	ClientConnections ClientConnectionStore
+	OIDCTokens        OIDCTokenRevoker
+	UserSync          UserIdentitySync
+}
+
 type Service struct {
 	cfg               *config.Config
-	db                *pgxpool.Pool
-	redis             *redis.Client
-	usersRepo         *users.Repository
-	sessions          *sessions.Service
-	mfaRepo           *mfa.Repository
-	tokensRepo        *tokens.Repository
-	outboxRepo        *outbox.Repository
+	usersRepo         UserStore
+	signupStore       SignupStore
+	sessions          SessionManager
+	mfa               MFAService
+	tokensRepo        TokenStore
+	email             EmailEnqueuer
 	oauthLister       OAuthProviderLister
 	clientConnections ClientConnectionStore
 	oidcTokens        OIDCTokenRevoker
-	sloHandler        SingleLogoutHandler
-	asynq             *asynq.Client
-	totpKey           []byte
+	userSync          UserIdentitySync
+}
+
+type UserIdentitySync interface {
+	OnUserCreated(ctx context.Context, userID uuid.UUID, email string) error
+	OnUserEmailChanged(ctx context.Context, userID uuid.UUID, newEmail string) error
 }
 
 type OAuthProviderLister interface {
@@ -76,10 +125,6 @@ type ClientConnectionStore interface {
 type OIDCTokenRevoker interface {
 	RevokeTokensByUserAndClient(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error
 	DeleteConsent(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error
-}
-
-type SingleLogoutHandler interface {
-	PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) error
 }
 
 type Profile struct {
@@ -98,31 +143,20 @@ type LoginResult struct {
 	DeviceID    string
 }
 
-func NewService(cfg *config.Config, db *pgxpool.Pool, redisClient *redis.Client, usersRepo *users.Repository, sessionsService *sessions.Service, mfaRepo *mfa.Repository, tokensRepo *tokens.Repository, outboxRepo *outbox.Repository, oauthLister OAuthProviderLister, clientConnections ClientConnectionStore, oidcTokens OIDCTokenRevoker, asynqClient *asynq.Client) (*Service, error) {
-	var key []byte
-	var err error
-	if cfg.TOTPEncryptionKey != "" {
-		key, err = security.DecodeBase64Key(cfg.TOTPEncryptionKey)
-		if err != nil {
-			return nil, err
-		}
-	}
-
+func NewService(deps Deps) *Service {
 	return &Service{
-		cfg:               cfg,
-		db:                db,
-		redis:             redisClient,
-		usersRepo:         usersRepo,
-		sessions:          sessionsService,
-		mfaRepo:           mfaRepo,
-		tokensRepo:        tokensRepo,
-		outboxRepo:        outboxRepo,
-		oauthLister:       oauthLister,
-		clientConnections: clientConnections,
-		oidcTokens:        oidcTokens,
-		asynq:             asynqClient,
-		totpKey:           key,
-	}, nil
+		cfg:               deps.Config,
+		usersRepo:         deps.Users,
+		signupStore:       deps.Signup,
+		sessions:          deps.Sessions,
+		mfa:               deps.MFA,
+		tokensRepo:        deps.Tokens,
+		email:             deps.Email,
+		oauthLister:       deps.OAuthLister,
+		clientConnections: deps.ClientConnections,
+		oidcTokens:        deps.OIDCTokens,
+		userSync:          deps.UserSync,
+	}
 }
 
 func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (*Profile, error) {
@@ -131,13 +165,9 @@ func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (*Profile, e
 		return nil, err
 	}
 
-	factors, err := s.mfaRepo.ListEnabled(ctx, userID)
+	mfaMethods, err := s.mfa.ListEnabledMethods(ctx, userID)
 	if err != nil {
 		return nil, err
-	}
-	mfaMethods := make([]string, 0, len(factors))
-	for _, f := range factors {
-		mfaMethods = append(mfaMethods, f.FactorType)
 	}
 
 	providers, err := s.oauthLister.ListProvidersByUser(ctx, userID)
@@ -196,13 +226,10 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 	verifyHash := security.HashToken(verifyToken)
 	verifyExpires := time.Now().Add(emailVerificationTTL)
 	verifyURL := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, verifyToken)
-	emailPayload, err := json.Marshal(email.TaskPayload{
+	emailPayload := email.TaskPayload{
 		To:      req.Email,
 		Subject: "Verify your email",
 		Text:    fmt.Sprintf("Verify your email: %s", verifyURL),
-	})
-	if err != nil {
-		return nil, err
 	}
 
 	var name *string
@@ -210,39 +237,21 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 		name = &req.Name
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
-
-	user, err := s.usersRepo.CreateTx(ctx, tx, users.CreateUserParams{
+	user, err := s.signupStore.CreateUserWithVerification(ctx, users.CreateUserParams{
 		Email:           req.Email,
 		EmailVerified:   false,
 		PasswordHash:    &passwordHash,
 		PasswordEnabled: true,
 		Name:            name,
-	})
+	}, verifyHash, verifyExpires, emailPayload)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return nil, ErrUserExists
+		return nil, err
+	}
+
+	if s.userSync != nil {
+		if err := s.userSync.OnUserCreated(ctx, user.ID, user.Email); err != nil {
+			log.Printf("auth signup: failed to bind pending user assignments for %s: %v", user.ID, err)
 		}
-		return nil, err
-	}
-
-	if err := s.tokensRepo.CreateEmailVerificationTx(ctx, tx, user.ID, verifyHash, verifyExpires); err != nil {
-		return nil, err
-	}
-
-	if err := s.outboxRepo.InsertTx(ctx, tx, ques.TaskEmailVerification, ques.QueueDefault, emailPayload); err != nil {
-		return nil, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
 	}
 
 	return user, nil
@@ -276,11 +285,11 @@ func (s *Service) CompleteLogin(ctx context.Context, user *users.User, deviceID 
 
 	_ = s.usersRepo.UpdateLastLogin(ctx, user.ID)
 
-	factors, err := s.mfaRepo.ListEnabled(ctx, user.ID)
+	challenge, err := s.mfa.StartChallenge(ctx, user.ID, user.Email, deviceID, ipAddress, userAgent)
 	if err != nil {
-		return nil, err
+		return nil, mapMFAError(err)
 	}
-	if len(factors) == 0 {
+	if challenge == nil {
 		_, pair, err := s.sessions.Create(ctx, user.ID, deviceID, ipAddress, userAgent)
 		if err != nil {
 			return nil, err
@@ -292,128 +301,44 @@ func (s *Service) CompleteLogin(ctx context.Context, user *users.User, deviceID 
 		}, nil
 	}
 
-	challengeToken, methods, err := s.createMFAChallenge(ctx, user, deviceID, ipAddress, userAgent, factors)
-	if err != nil {
-		return nil, err
-	}
-
 	return &LoginResult{
 		User:        user,
 		MFARequired: true,
-		MFAToken:    challengeToken,
-		MFAMethods:  methods,
+		MFAToken:    challenge.Token,
+		MFAMethods:  challenge.Methods,
 		DeviceID:    deviceID,
 	}, nil
 }
 
 func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor string, code string, cookieDeviceID string) (*LoginResult, error) {
-	challengeHash := security.HashToken(challengeToken)
-	challenge, err := s.mfaRepo.FindChallengeByTokenHash(ctx, challengeHash)
+	res, err := s.mfa.VerifyChallenge(ctx, challengeToken, factor, code, cookieDeviceID)
 	if err != nil {
-		return nil, ErrMFANotConfigured
+		return nil, mapMFAError(err)
 	}
 
-	if challenge.DeviceID != nil && *challenge.DeviceID != "" {
-		if cookieDeviceID == "" || subtle.ConstantTimeCompare([]byte(*challenge.DeviceID), []byte(cookieDeviceID)) != 1 {
-			return nil, sessions.ErrDeviceMismatch
-		}
-	}
-
-	user, err := s.usersRepo.FindByID(ctx, challenge.UserID)
+	user, err := s.usersRepo.FindByID(ctx, res.UserID)
 	if err != nil {
 		return nil, err
 	}
-
 	if !user.EmailVerified {
 		return nil, ErrEmailNotVerified
 	}
 
-	if challenge.ConsumedAt != nil || time.Now().After(challenge.ExpiresAt) || challenge.Attempts >= maxMFAChallengeAttempts {
-		return nil, ErrMFANotConfigured
-	}
-
-	if !containsFactor(challenge.RequiredFactors, factor) {
-		return nil, ErrMFANotConfigured
-	}
-
-	if containsFactor(challenge.VerifiedFactors, factor) {
-		return nil, ErrMFANotConfigured
-	}
-
-	switch factor {
-	case "email":
-		if challenge.EmailCodeHash == nil {
-			return nil, ErrMFANotConfigured
-		}
-		computed := security.HashToken(code + ":" + challengeToken)
-		if subtle.ConstantTimeCompare([]byte(computed), []byte(*challenge.EmailCodeHash)) != 1 {
-			_, _ = s.mfaRepo.IncrementChallengeAttempts(ctx, challenge.ID, maxMFAChallengeAttempts)
-			return nil, mfa.ErrInvalidCode
-		}
-	case "totp":
-		if s.totpKey == nil {
-			return nil, ErrMFANotConfigured
-		}
-		factorRecord, err := s.mfaRepo.GetFactor(ctx, challenge.UserID, "totp")
-		if err != nil {
-			return nil, ErrMFANotConfigured
-		}
-		secret, err := security.Decrypt(s.totpKey, factorRecord.SecretEncrypted)
-		if err != nil {
-			return nil, err
-		}
-		if !mfa.VerifyTOTP(string(secret), code) {
-			_, _ = s.mfaRepo.IncrementChallengeAttempts(ctx, challenge.ID, maxMFAChallengeAttempts)
-			return nil, mfa.ErrInvalidCode
-		}
-	default:
-		return nil, ErrMFANotConfigured
-	}
-
-	updated := append(challenge.VerifiedFactors, factor)
-	var consumedAt *time.Time
-	// Any single verified factor satisfies the MFA requirement
-	if len(updated) > 0 {
-		now := time.Now()
-		consumedAt = &now
-	}
-
-	deviceID := ""
-	if challenge.DeviceID != nil {
-		deviceID = *challenge.DeviceID
-	}
-
-	consumed, err := s.mfaRepo.ConsumeChallenge(ctx, challenge.ID, updated, consumedAt, maxMFAChallengeAttempts)
-	if err != nil {
-		return nil, err
-	}
-	if !consumed {
-		return nil, ErrMFANotConfigured
-	}
-
-	if consumedAt == nil {
+	if !res.Consumed {
 		return &LoginResult{
 			User:        user,
 			MFARequired: true,
 			MFAToken:    challengeToken,
-			MFAMethods:  remainingFactors(challenge.RequiredFactors, updated),
-			DeviceID:    deviceID,
+			MFAMethods:  res.RemainingMethods,
+			DeviceID:    res.DeviceID,
 		}, nil
 	}
 
-	if deviceID == "" {
+	if res.DeviceID == "" {
 		return nil, ErrMFANotConfigured
 	}
-	var ipAddress string
-	var userAgent string
-	if challenge.IPAddress != nil {
-		ipAddress = *challenge.IPAddress
-	}
-	if challenge.UserAgent != nil {
-		userAgent = *challenge.UserAgent
-	}
 
-	_, pair, err := s.sessions.Create(ctx, challenge.UserID, deviceID, ipAddress, userAgent)
+	_, pair, err := s.sessions.Create(ctx, res.UserID, res.DeviceID, res.IPAddress, res.UserAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -421,65 +346,30 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 	return &LoginResult{
 		User:     user,
 		Tokens:   pair,
-		DeviceID: deviceID,
+		DeviceID: res.DeviceID,
 	}, nil
 }
 
 func (s *Service) TriggerMFA(ctx context.Context, challengeToken string, factor string, cookieDeviceID string) error {
-	challengeHash := security.HashToken(challengeToken)
-	challenge, err := s.mfaRepo.FindChallengeByTokenHash(ctx, challengeHash)
-	if err != nil {
+	if err := s.mfa.TriggerChallenge(ctx, challengeToken, factor, cookieDeviceID); err != nil {
+		return mapMFAError(err)
+	}
+	return nil
+}
+
+func mapMFAError(err error) error {
+	switch {
+	case errors.Is(err, mfa.ErrDeviceMismatch):
+		return sessions.ErrDeviceMismatch
+	case errors.Is(err, mfa.ErrTriggerCooldown):
+		return ErrMFATriggerCooldown
+	case errors.Is(err, mfa.ErrServiceUnavailable):
+		return ErrServiceUnavailable
+	case errors.Is(err, mfa.ErrNotConfigured):
 		return ErrMFANotConfigured
-	}
-
-	if challenge.DeviceID != nil && *challenge.DeviceID != "" {
-		if cookieDeviceID == "" || subtle.ConstantTimeCompare([]byte(*challenge.DeviceID), []byte(cookieDeviceID)) != 1 {
-			return sessions.ErrDeviceMismatch
-		}
-	}
-
-	if challenge.ConsumedAt != nil || time.Now().After(challenge.ExpiresAt) || challenge.Attempts >= maxMFAChallengeAttempts {
-		return ErrMFANotConfigured
-	}
-
-	if factor != "email" {
-		return errors.New("unsupported factor trigger")
-	}
-	if !containsFactor(challenge.RequiredFactors, "email") {
-		return ErrMFANotConfigured
-	}
-
-	if s.redis != nil {
-		cooldownKey := fmt.Sprintf("mfa:trigger:cooldown:%s", challenge.ID.String())
-		acquired, err := s.redis.SetNX(ctx, cooldownKey, "1", mfaTriggerCooldown).Result()
-		if err != nil {
-			return ErrServiceUnavailable
-		}
-		if !acquired {
-			return ErrMFATriggerCooldown
-		}
-	}
-
-	user, err := s.usersRepo.FindByID(ctx, challenge.UserID)
-	if err != nil {
+	default:
 		return err
 	}
-
-	code, err := security.GenerateNumericCode(6)
-	if err != nil {
-		return err
-	}
-
-	hash := security.HashToken(code + ":" + challengeToken)
-	if err := s.mfaRepo.UpdateEmailCode(ctx, challenge.ID, hash); err != nil {
-		return err
-	}
-
-	return s.enqueueEmail(ctx, ques.TaskEmailOTP, email.TaskPayload{
-		To:      user.Email,
-		Subject: "Your login code",
-		Text:    fmt.Sprintf("Your login code is %s", code),
-	})
 }
 
 func (s *Service) Refresh(ctx context.Context, refreshToken string, deviceID string) (*LoginResult, error) {
@@ -505,17 +395,7 @@ func (s *Service) ensureDeviceID(deviceID string) (string, error) {
 	return security.GenerateToken(24)
 }
 
-func (s *Service) SetSLOHandler(handler SingleLogoutHandler) {
-	s.sloHandler = handler
-}
-
 func (s *Service) Logout(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) error {
-	if s.sloHandler != nil {
-		if err := s.sloHandler.PerformSingleLogout(ctx, sessionID); err != nil {
-			// Proceed with revoking the session even if back-channel notification fails
-		}
-	}
-
 	return s.sessions.Revoke(ctx, userID, sessionID)
 }
 
@@ -566,11 +446,7 @@ func (s *Service) ResetPassword(ctx context.Context, token string, newPassword s
 		return err
 	}
 
-	if revokedIDs, err := s.sessions.RevokeAll(ctx, userID); err == nil && s.sloHandler != nil {
-		for _, sid := range revokedIDs {
-			_ = s.sloHandler.PerformSingleLogout(ctx, sid)
-		}
-	}
+	_ = s.sessions.RevokeAll(ctx, userID)
 	return nil
 }
 
@@ -597,16 +473,10 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, currentS
 		return err
 	}
 
-	var revokedIDs []uuid.UUID
 	if currentSessionID != uuid.Nil {
-		revokedIDs, err = s.sessions.RevokeAllExcept(ctx, userID, currentSessionID)
+		_ = s.sessions.RevokeAllExcept(ctx, userID, currentSessionID)
 	} else {
-		revokedIDs, err = s.sessions.RevokeAll(ctx, userID)
-	}
-	if err == nil && s.sloHandler != nil {
-		for _, sid := range revokedIDs {
-			_ = s.sloHandler.PerformSingleLogout(ctx, sid)
-		}
+		_ = s.sessions.RevokeAll(ctx, userID)
 	}
 	return nil
 }
@@ -642,6 +512,11 @@ func (s *Service) VerifyEmail(ctx context.Context, token string) error {
 				return ErrUserExists
 			}
 			return err
+		}
+		if s.userSync != nil {
+			if err := s.userSync.OnUserEmailChanged(ctx, userID, *targetEmail); err != nil {
+				log.Printf("auth verify_email: failed to sync RBAC email for %s: %v", userID, err)
+			}
 		}
 		return nil
 	}
@@ -695,55 +570,6 @@ func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr s
 	})
 }
 
-func (s *Service) EnableEmailMFA(ctx context.Context, userID uuid.UUID) error {
-	_, err := s.mfaRepo.UpsertFactor(ctx, userID, "email", nil, true)
-	return err
-}
-
-func (s *Service) DisableEmailMFA(ctx context.Context, userID uuid.UUID) error {
-	return s.mfaRepo.Disable(ctx, userID, "email")
-}
-
-func (s *Service) EnableTOTP(ctx context.Context, userID uuid.UUID, emailAddr string) (string, string, error) {
-	if s.totpKey == nil {
-		return "", "", ErrMFANotConfigured
-	}
-	secret, url, err := mfa.GenerateTOTPSecret(emailAddr)
-	if err != nil {
-		return "", "", err
-	}
-	enc, err := security.Encrypt(s.totpKey, []byte(secret))
-	if err != nil {
-		return "", "", err
-	}
-	if _, err := s.mfaRepo.UpsertFactor(ctx, userID, "totp", enc, false); err != nil {
-		return "", "", err
-	}
-	return secret, url, nil
-}
-
-func (s *Service) VerifyTOTP(ctx context.Context, userID uuid.UUID, code string) error {
-	if s.totpKey == nil {
-		return ErrMFANotConfigured
-	}
-	factor, err := s.mfaRepo.GetFactor(ctx, userID, "totp")
-	if err != nil {
-		return ErrMFANotConfigured
-	}
-	secret, err := security.Decrypt(s.totpKey, factor.SecretEncrypted)
-	if err != nil {
-		return err
-	}
-	if !mfa.VerifyTOTP(string(secret), code) {
-		return mfa.ErrInvalidCode
-	}
-	return s.mfaRepo.Enable(ctx, userID, "totp")
-}
-
-func (s *Service) DisableTOTP(ctx context.Context, userID uuid.UUID) error {
-	return s.mfaRepo.Disable(ctx, userID, "totp")
-}
-
 func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User) error {
 	verifyToken, err := security.GenerateToken(32)
 	if err != nil {
@@ -763,105 +589,9 @@ func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User) e
 	})
 }
 
-func (s *Service) createMFAChallenge(ctx context.Context, user *users.User, deviceID string, ipAddress string, userAgent string, factors []mfa.Factor) (string, []string, error) {
-	challengeToken, err := security.GenerateToken(24)
-	if err != nil {
-		return "", nil, err
-	}
-
-	var methods []string
-	var emailCodeHash *string
-	hasOtherFactors := false
-	for _, factor := range factors {
-		if factor.FactorType != "email" {
-			hasOtherFactors = true
-			break
-		}
-	}
-
-	for _, factor := range factors {
-		methods = append(methods, factor.FactorType)
-		if factor.FactorType == "email" {
-			code, err := security.GenerateNumericCode(6)
-			if err != nil {
-				return "", nil, err
-			}
-			hash := security.HashToken(code + ":" + challengeToken)
-			emailCodeHash = &hash
-
-			// Only send immediately if email is the only factor
-			if !hasOtherFactors {
-				if err := s.enqueueEmail(ctx, ques.TaskEmailOTP, email.TaskPayload{
-					To:      user.Email,
-					Subject: "Your login code",
-					Text:    fmt.Sprintf("Your login code is %s", code),
-				}); err != nil {
-					return "", nil, err
-				}
-			}
-		}
-	}
-
-	device := deviceID
-	ip := ipAddress
-	ua := userAgent
-
-	challenge := mfa.Challenge{
-		UserID:          user.ID,
-		TokenHash:       security.HashToken(challengeToken),
-		RequiredFactors: methods,
-		VerifiedFactors: []string{},
-		EmailCodeHash:   emailCodeHash,
-		ExpiresAt:       time.Now().Add(s.cfg.EmailOTPTTL),
-		DeviceID:        &device,
-		IPAddress:       &ip,
-		UserAgent:       &ua,
-	}
-
-	if _, err := s.mfaRepo.CreateChallenge(ctx, challenge); err != nil {
-		return "", nil, err
-	}
-
-	return challengeToken, methods, nil
-}
-
 func (s *Service) enqueueEmail(ctx context.Context, taskType string, payload email.TaskPayload) error {
-	if s.asynq == nil {
-		return errors.New("asynq not configured")
+	if s.email == nil {
+		return errors.New("email dispatcher not configured")
 	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-
-	_, err = s.asynq.Enqueue(asynq.NewTask(taskType, data), asynq.Queue(ques.QueueDefault), asynq.MaxRetry(5))
-	return err
-}
-
-func containsFactor(items []string, factor string) bool {
-	for _, item := range items {
-		if item == factor {
-			return true
-		}
-	}
-	return false
-}
-
-func hasAllFactors(required []string, verified []string) bool {
-	for _, item := range required {
-		if !containsFactor(verified, item) {
-			return false
-		}
-	}
-	return true
-}
-
-func remainingFactors(required []string, verified []string) []string {
-	var remaining []string
-	for _, item := range required {
-		if !containsFactor(verified, item) {
-			remaining = append(remaining, item)
-		}
-	}
-	return remaining
+	return s.email.Enqueue(ctx, taskType, payload)
 }

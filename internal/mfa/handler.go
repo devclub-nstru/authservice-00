@@ -1,44 +1,20 @@
 package mfa
 
 import (
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
-	"time"
 
 	"kael/internal/audit"
-	"kael/internal/config"
 	"kael/internal/ctxkeys"
-	"kael/internal/email"
 	"kael/internal/httpx"
-	"kael/internal/ques"
-	"kael/internal/security"
-	"kael/internal/users"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
-	"github.com/redis/go-redis/v9"
 )
 
-const maxEmailMFASetupAttempts = 5
-
-type emailSetupChallenge struct {
-	ChallengeID string `json:"challenge_id"`
-	CodeHash    string `json:"code_hash"`
-	Attempts    int    `json:"attempts"`
-}
-
 type Handler struct {
-	repo    *Repository
-	users   *users.Repository
-	cfg     *config.Config
-	redis   *redis.Client
-	asynq   *asynq.Client
+	service *Service
 	audit   *audit.Service
-	totpKey []byte
 }
 
 type TOTPVerifyRequest struct {
@@ -49,16 +25,8 @@ type EmailVerifyRequest struct {
 	Code string `json:"code" binding:"required"`
 }
 
-func NewHandler(repo *Repository, usersRepo *users.Repository, cfg *config.Config, redisClient *redis.Client, asynqClient *asynq.Client, auditService *audit.Service) (*Handler, error) {
-	var key []byte
-	var err error
-	if cfg.TOTPEncryptionKey != "" {
-		key, err = security.DecodeBase64Key(cfg.TOTPEncryptionKey)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &Handler{repo: repo, users: usersRepo, cfg: cfg, redis: redisClient, asynq: asynqClient, audit: auditService, totpKey: key}, nil
+func NewHandler(service *Service, auditService *audit.Service) *Handler {
+	return &Handler{service: service, audit: auditService}
 }
 
 // EnableTOTP generates a new TOTP secret
@@ -75,31 +43,14 @@ func (h *Handler) EnableTOTP(c *gin.Context) {
 		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
 		return
 	}
-	if h.totpKey == nil {
-		httpx.RespondError(c, http.StatusBadRequest, "totp_unavailable", "totp not configured", nil)
-		return
-	}
 
-	user, err := h.users.FindByID(c.Request.Context(), userID)
+	secret, url, err := h.service.StartTOTPSetup(c.Request.Context(), userID)
 	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "invalid_user", err.Error(), nil)
-		return
-	}
-
-	secret, url, err := GenerateTOTPSecret(user.Email)
-	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "totp_generate_failed", err.Error(), nil)
-		return
-	}
-
-	enc, err := security.Encrypt(h.totpKey, []byte(secret))
-	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "totp_encrypt_failed", err.Error(), nil)
-		return
-	}
-
-	if _, err := h.repo.UpsertFactor(c.Request.Context(), userID, "totp", enc, false); err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "totp_store_failed", err.Error(), nil)
+		if errors.Is(err, ErrTOTPUnavailable) {
+			httpx.RespondError(c, http.StatusBadRequest, "totp_unavailable", err.Error(), nil)
+			return
+		}
+		httpx.RespondError(c, http.StatusInternalServerError, "totp_setup_failed", err.Error(), nil)
 		return
 	}
 
@@ -125,10 +76,6 @@ func (h *Handler) VerifyTOTP(c *gin.Context) {
 		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
 		return
 	}
-	if h.totpKey == nil {
-		httpx.RespondError(c, http.StatusBadRequest, "totp_unavailable", "totp not configured", nil)
-		return
-	}
 
 	var req TOTPVerifyRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -136,25 +83,17 @@ func (h *Handler) VerifyTOTP(c *gin.Context) {
 		return
 	}
 
-	factor, err := h.repo.GetFactor(c.Request.Context(), userID, "totp")
-	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "totp_missing", "totp not configured", nil)
-		return
-	}
-
-	secret, err := security.Decrypt(h.totpKey, factor.SecretEncrypted)
-	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "totp_decrypt_failed", err.Error(), nil)
-		return
-	}
-
-	if !VerifyTOTP(string(secret), req.Code) {
-		httpx.RespondError(c, http.StatusBadRequest, "totp_invalid", "invalid code", nil)
-		return
-	}
-
-	if err := h.repo.Enable(c.Request.Context(), userID, "totp"); err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "totp_enable_failed", err.Error(), nil)
+	if err := h.service.ConfirmTOTPSetup(c.Request.Context(), userID, req.Code); err != nil {
+		switch {
+		case errors.Is(err, ErrTOTPUnavailable):
+			httpx.RespondError(c, http.StatusBadRequest, "totp_unavailable", err.Error(), nil)
+		case errors.Is(err, ErrNotConfigured):
+			httpx.RespondError(c, http.StatusBadRequest, "totp_missing", "totp not configured", nil)
+		case errors.Is(err, ErrInvalidCode):
+			httpx.RespondError(c, http.StatusBadRequest, "totp_invalid", "invalid code", nil)
+		default:
+			httpx.RespondError(c, http.StatusInternalServerError, "totp_enable_failed", err.Error(), nil)
+		}
 		return
 	}
 
@@ -184,7 +123,7 @@ func (h *Handler) DisableTOTP(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.Disable(c.Request.Context(), userID, "totp"); err != nil {
+	if err := h.service.DisableFactor(c.Request.Context(), userID, "totp"); err != nil {
 		httpx.RespondError(c, http.StatusInternalServerError, "totp_disable_failed", err.Error(), nil)
 		return
 	}
@@ -214,60 +153,13 @@ func (h *Handler) EnableEmail(c *gin.Context) {
 		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
 		return
 	}
-	if h.redis == nil || h.asynq == nil {
-		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa setup temporarily unavailable", nil)
-		return
-	}
 
-	ctx := c.Request.Context()
-	user, err := h.users.FindByID(ctx, userID)
-	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "invalid_user", err.Error(), nil)
-		return
-	}
-
-	code, err := security.GenerateNumericCode(6)
-	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "code_generate_failed", err.Error(), nil)
-		return
-	}
-
-	challengeID := uuid.NewString()
-	hash := security.HashToken(code + ":" + userID.String() + ":" + challengeID)
-	challengeBytes, err := json.Marshal(emailSetupChallenge{
-		ChallengeID: challengeID,
-		CodeHash:    hash,
-		Attempts:    0,
-	})
-	if err != nil {
+	if err := h.service.StartEmailSetup(c.Request.Context(), userID); err != nil {
+		if errors.Is(err, ErrServiceUnavailable) {
+			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa setup temporarily unavailable", nil)
+			return
+		}
 		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_setup_failed", err.Error(), nil)
-		return
-	}
-
-	ttl := h.cfg.EmailOTPTTL
-	if ttl <= 0 {
-		ttl = 10 * time.Minute
-	}
-	key := emailMFASetupKey(userID)
-	if err := h.redis.Set(ctx, key, challengeBytes, ttl).Err(); err != nil {
-		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa setup temporarily unavailable", nil)
-		return
-	}
-
-	payload := email.TaskPayload{
-		To:      user.Email,
-		Subject: "Verify Email MFA Setup",
-		Text:    "Your verification code is: " + code,
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		_ = h.redis.Del(ctx, key).Err()
-		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_setup_failed", err.Error(), nil)
-		return
-	}
-	if _, err := h.asynq.EnqueueContext(ctx, asynq.NewTask(ques.TaskEmailOTP, data), asynq.Queue(ques.QueueDefault), asynq.MaxRetry(5)); err != nil {
-		_ = h.redis.Del(ctx, key).Err()
-		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "failed to enqueue verification email", nil)
 		return
 	}
 
@@ -290,10 +182,6 @@ func (h *Handler) VerifyEmail(c *gin.Context) {
 		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
 		return
 	}
-	if h.redis == nil {
-		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa verification temporarily unavailable", nil)
-		return
-	}
 
 	var req EmailVerifyRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -301,59 +189,21 @@ func (h *Handler) VerifyEmail(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-	key := emailMFASetupKey(userID)
-	raw, err := h.redis.Get(ctx, key).Bytes()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			httpx.RespondError(c, http.StatusBadRequest, "email_mfa_expired", "verification code expired or not requested", nil)
-			return
+	if err := h.service.ConfirmEmailSetup(c.Request.Context(), userID, req.Code); err != nil {
+		switch {
+		case errors.Is(err, ErrServiceUnavailable):
+			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa verification temporarily unavailable", nil)
+		case errors.Is(err, ErrSetupExpired):
+			httpx.RespondError(c, http.StatusBadRequest, "email_mfa_expired", err.Error(), nil)
+		case errors.Is(err, ErrTooManyAttempts), errors.Is(err, ErrInvalidCode):
+			httpx.RespondError(c, http.StatusBadRequest, "email_mfa_invalid", err.Error(), nil)
+		default:
+			httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_enable_failed", err.Error(), nil)
 		}
-		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa verification temporarily unavailable", nil)
 		return
 	}
 
-	var challenge emailSetupChallenge
-	if err := json.Unmarshal(raw, &challenge); err != nil || challenge.ChallengeID == "" || challenge.CodeHash == "" {
-		_ = h.redis.Del(ctx, key).Err()
-		httpx.RespondError(c, http.StatusBadRequest, "email_mfa_expired", "verification code expired or not requested", nil)
-		return
-	}
-
-	if challenge.Attempts >= maxEmailMFASetupAttempts {
-		_ = h.redis.Del(ctx, key).Err()
-		httpx.RespondError(c, http.StatusBadRequest, "email_mfa_invalid", "too many failed attempts; please request a new code", nil)
-		return
-	}
-
-	computed := security.HashToken(req.Code + ":" + userID.String() + ":" + challenge.ChallengeID)
-	if subtle.ConstantTimeCompare([]byte(computed), []byte(challenge.CodeHash)) != 1 {
-		challenge.Attempts++
-		if challenge.Attempts >= maxEmailMFASetupAttempts {
-			_ = h.redis.Del(ctx, key).Err()
-		} else if updated, err := json.Marshal(challenge); err == nil {
-			_ = h.redis.Set(ctx, key, updated, redis.KeepTTL).Err()
-		}
-		httpx.RespondError(c, http.StatusBadRequest, "email_mfa_invalid", "invalid code", nil)
-		return
-	}
-
-	deleted, err := h.redis.Del(ctx, key).Result()
-	if err != nil {
-		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa verification temporarily unavailable", nil)
-		return
-	}
-	if deleted == 0 {
-		httpx.RespondError(c, http.StatusBadRequest, "email_mfa_expired", "verification code already used or expired", nil)
-		return
-	}
-
-	if _, err := h.repo.UpsertFactor(ctx, userID, "email", nil, true); err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_enable_failed", err.Error(), nil)
-		return
-	}
-
-	h.audit.Record(ctx, audit.Event{
+	h.audit.Record(c.Request.Context(), audit.Event{
 		ActorUserID: &userID,
 		Action:      audit.ActionMFAEnabled,
 		Status:      audit.StatusSuccess,
@@ -363,10 +213,6 @@ func (h *Handler) VerifyEmail(c *gin.Context) {
 	})
 
 	httpx.Respond(c, http.StatusOK, gin.H{"enabled": true})
-}
-
-func emailMFASetupKey(userID uuid.UUID) string {
-	return fmt.Sprintf("mfa:email:setup:%s", userID.String())
 }
 
 // DisableEmail disables email MFA
@@ -383,7 +229,7 @@ func (h *Handler) DisableEmail(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.Disable(c.Request.Context(), userID, "email"); err != nil {
+	if err := h.service.DisableFactor(c.Request.Context(), userID, "email"); err != nil {
 		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_disable_failed", err.Error(), nil)
 		return
 	}

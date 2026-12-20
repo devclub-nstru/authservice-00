@@ -60,11 +60,11 @@ func main() {
 	defer asynqClient.Close()
 
 	usersRepo := users.NewRepository(pool)
+	outboxRepo := outbox.NewRepository(pool)
 	sessionsRepo := sessions.NewRepository(pool)
-	sessionsService := sessions.NewService(sessionsRepo, cfg)
+	sessionsService := sessions.NewService(sessionsRepo, cfg, outboxRepo)
 	mfaRepo := mfa.NewRepository(pool)
 	tokensRepo := tokens.NewRepository(pool)
-	outboxRepo := outbox.NewRepository(pool)
 	oauthRepo := oauth.NewRepository(pool)
 	clientsRepo := clients.NewRepository(pool)
 	oidcRepo := oidc.NewRepository(pool)
@@ -79,30 +79,39 @@ func main() {
 	})
 	auditHandler := audit.NewHandler(auditService)
 
-	oauthService := oauth.NewService(cfg, oauthRepo, usersRepo, redisClient)
-	authService, err := auth.NewService(cfg, pool, redisClient, usersRepo, sessionsService, mfaRepo, tokensRepo, outboxRepo, oauthService, clientsRepo, oidcRepo, asynqClient)
+	mfaService, err := mfa.NewService(mfaRepo, usersRepo, cfg, redisClient, asynqClient)
 	if err != nil {
-		log.Fatal("Unable to initialize auth service:", err)
+		log.Fatal("Unable to initialize mfa service:", err)
 	}
+	rbacService := rbac.NewService(rbacRepo, usersRepo)
+	rbacHandler := rbac.NewHandler(rbacService)
+
+	oauthService := oauth.NewService(cfg, oauthRepo, usersRepo, redisClient, rbacService)
+	authService := auth.NewService(auth.Deps{
+		Config:            cfg,
+		Users:             usersRepo,
+		Signup:            auth.NewPostgresSignupStore(pool, usersRepo, tokensRepo, outboxRepo),
+		Sessions:          sessionsService,
+		MFA:               mfaService,
+		Tokens:            tokensRepo,
+		Email:             auth.NewAsynqEmailEnqueuer(asynqClient),
+		OAuthLister:       oauthService,
+		ClientConnections: clientsRepo,
+		OIDCTokens:        oidcRepo,
+		UserSync:          rbacService,
+	})
 	clientsService := clients.NewService(clientsRepo, usersRepo, redisClient, oidcRepo)
 	clientsHandler := clients.NewHandler(clientsService, auditService)
 	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo, asynqClient)
 	if err != nil {
 		log.Fatal("Unable to initialize OIDC service:", err)
 	}
-	authService.SetSLOHandler(oidcService)
 	oidcHandler := oidc.NewHandler(oidcService, cfg, sessionsService, auditService)
-
-	rbacService := rbac.NewService(rbacRepo, usersRepo)
-	rbacHandler := rbac.NewHandler(rbacService)
 
 	authHandler := auth.NewHandler(authService, cfg, auditService)
 	oauthHandler := oauth.NewHandler(oauthService, authService, cfg, auditService)
-	sessionsHandler := sessions.NewHandler(sessionsService)
-	mfaHandler, err := mfa.NewHandler(mfaRepo, usersRepo, cfg, redisClient, asynqClient, auditService)
-	if err != nil {
-		log.Fatal("Unable to initialize mfa handler:", err)
-	}
+	sessionsHandler := sessions.NewHandler(sessionsService, cfg)
+	mfaHandler := mfa.NewHandler(mfaService, auditService)
 
 	r := gin.Default()
 	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
