@@ -1,5 +1,10 @@
 package oidc
 
+type OAuth2ErrorResponse struct {
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description,omitempty"`
+}
+
 type TokenRequest struct {
 	GrantType    string `form:"grant_type" binding:"required"`
 	Code         string `form:"code"`

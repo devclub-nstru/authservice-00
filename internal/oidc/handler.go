@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"kael/internal/audit"
 	"kael/internal/config"
 	"kael/internal/httpx"
 	"kael/internal/security"
@@ -20,13 +21,15 @@ type Handler struct {
 	service         *Service
 	cfg             *config.Config
 	sessionsService *sessions.Service
+	audit           *audit.Service
 }
 
-func NewHandler(service *Service, cfg *config.Config, sessionsService *sessions.Service) *Handler {
+func NewHandler(service *Service, cfg *config.Config, sessionsService *sessions.Service, auditService *audit.Service) *Handler {
 	return &Handler{
 		service:         service,
 		cfg:             cfg,
 		sessionsService: sessionsService,
+		audit:           auditService,
 	}
 }
 
@@ -118,6 +121,20 @@ func (h *Handler) Authorize(c *gin.Context) {
 		c.Redirect(http.StatusFound, result.RedirectURI)
 
 	case "redirect_error":
+		if result.Error == "access_denied" {
+			var actorPtr *uuid.UUID
+			if userID != uuid.Nil {
+				actorPtr = &userID
+			}
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: actorPtr,
+				Action:      audit.ActionOIDCAccessDenied,
+				Status:      audit.StatusFailure,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+				Metadata:    map[string]any{"client_id": clientID, "reason": result.ErrorDescription},
+			})
+		}
 		c.Redirect(http.StatusFound, buildErrorRedirectURL(result.RedirectURI, result.Error, result.ErrorDescription, result.State))
 
 	default:
@@ -192,19 +209,21 @@ func (h *Handler) SubmitConsent(c *gin.Context) {
 
 // Token handles the OIDC token endpoint
 // @Summary      OIDC Token
-// @Description  Exchange an authorization code for tokens, or refresh an access token using a refresh token
+// @Description  Exchange an authorization code for tokens, or refresh an access token using a refresh token. Supports client_secret_basic (HTTP Basic Auth) and client_secret_post.
 // @Tags         oidc
 // @Accept       application/x-www-form-urlencoded
 // @Produce      json
 // @Param        grant_type formData string true "Grant type (authorization_code or refresh_token)"
 // @Param        code formData string false "Authorization code (required only for authorization_code grant)"
 // @Param        redirect_uri formData string false "Redirect URI used in authorize (required only for authorization_code grant)"
-// @Param        client_id formData string true "Client ID"
-// @Param        client_secret formData string false "Client secret (required for confidential clients)"
+// @Param        client_id formData string false "Client ID (or via HTTP Basic Auth)"
+// @Param        client_secret formData string false "Client secret (or via HTTP Basic Auth)"
 // @Param        code_verifier formData string false "PKCE code verifier (required only when PKCE was used)"
 // @Param        refresh_token formData string false "Refresh token (required only for refresh_token grant)"
 // @Success      200 {object} TokenResponse
-// @Failure      400 {object} httpx.Response{error=httpx.ErrorResponse}
+// @Failure      400 {object} OAuth2ErrorResponse
+// @Failure      401 {object} OAuth2ErrorResponse
+// @Failure      403 {object} OAuth2ErrorResponse
 // @Router       /oidc/token [post]
 func (h *Handler) Token(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
@@ -253,11 +272,12 @@ func (h *Handler) Token(c *gin.Context) {
 
 // UserInfo returns user profile information
 // @Summary      OIDC UserInfo
-// @Description  Return user profile data based on access token
+// @Description  Return user profile data based on access token and granted scopes
 // @Tags         oidc
 // @Produce      json
 // @Success      200 {object} UserInfoResponse
-// @Failure      401 {object} httpx.Response{error=httpx.ErrorResponse}
+// @Failure      401 {object} OAuth2ErrorResponse
+// @Failure      403 {object} OAuth2ErrorResponse
 // @Router       /oidc/userinfo [get]
 func (h *Handler) UserInfo(c *gin.Context) {
 	accessToken := extractBearerToken(c)
@@ -281,12 +301,16 @@ func (h *Handler) UserInfo(c *gin.Context) {
 
 // Revoke revokes an access or refresh token
 // @Summary      Revoke Token
-// @Description  Revoke an access or refresh token
+// @Description  Revoke an access or refresh token (requires client authentication via HTTP Basic Auth or client_id/client_secret)
 // @Tags         oidc
 // @Accept       application/x-www-form-urlencoded
 // @Produce      json
 // @Param        token formData string true "Token to revoke"
-// @Success      200 {object} httpx.Response{data=map[string]bool}
+// @Param        client_id formData string false "Client ID (or via HTTP Basic Auth)"
+// @Param        client_secret formData string false "Client secret (or via HTTP Basic Auth)"
+// @Success      200 {object} map[string]bool
+// @Failure      400 {object} OAuth2ErrorResponse
+// @Failure      401 {object} OAuth2ErrorResponse
 // @Router       /oidc/revoke [post]
 func (h *Handler) Revoke(c *gin.Context) {
 	var req RevokeRequest
@@ -300,6 +324,13 @@ func (h *Handler) Revoke(c *gin.Context) {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
+	h.audit.Record(c.Request.Context(), audit.Event{
+		Action:    audit.ActionOIDCTokenRevoked,
+		Status:    audit.StatusSuccess,
+		IPAddress: c.ClientIP(),
+		UserAgent: c.GetHeader("User-Agent"),
+		Metadata:  map[string]any{"client_id": clientID},
+	})
 	c.JSON(http.StatusOK, gin.H{"revoked": true})
 }
 
@@ -380,6 +411,14 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 		if err == nil {
 			_ = h.sessionsService.Revoke(c.Request.Context(), userID, sessionID)
 			ClearSessionCookie(c, h.cfg)
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: &userID,
+				Action:      audit.ActionOIDCLogout,
+				Status:      audit.StatusSuccess,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+				Metadata:    map[string]any{"client_id": clientID},
+			})
 		}
 	}
 
@@ -517,13 +556,16 @@ func (h *Handler) JWKS(c *gin.Context) {
 
 // Introspect validates an access token and returns its metadata
 // @Summary      Token Introspection
-// @Description  Inspect an access token — returns active status and claims
+// @Description  Inspect an access token (requires client authentication via HTTP Basic Auth or client_id/client_secret)
 // @Tags         oidc
 // @Accept       application/x-www-form-urlencoded
 // @Produce      json
 // @Param        token formData string true "The access token to introspect"
+// @Param        client_id formData string false "Client ID (or via HTTP Basic Auth)"
+// @Param        client_secret formData string false "Client secret (or via HTTP Basic Auth)"
 // @Success      200 {object} IntrospectResponse
-// @Failure      400 {object} httpx.Response{error=httpx.ErrorResponse}
+// @Failure      400 {object} OAuth2ErrorResponse
+// @Failure      401 {object} OAuth2ErrorResponse
 // @Router       /oidc/introspect [post]
 func (h *Handler) Introspect(c *gin.Context) {
 	var req IntrospectRequest

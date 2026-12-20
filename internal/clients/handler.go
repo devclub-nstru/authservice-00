@@ -3,6 +3,7 @@ package clients
 import (
 	"net/http"
 
+	"kael/internal/audit"
 	"kael/internal/ctxkeys"
 	"kael/internal/httpx"
 
@@ -12,10 +13,11 @@ import (
 
 type Handler struct {
 	service *Service
+	audit   *audit.Service
 }
 
-func NewHandler(service *Service) *Handler {
-	return &Handler{service: service}
+func NewHandler(service *Service, auditService *audit.Service) *Handler {
+	return &Handler{service: service, audit: auditService}
 }
 
 // CreateClient creates a new client application
@@ -46,6 +48,17 @@ func (h *Handler) CreateClient(c *gin.Context) {
 		h.handleError(c, err)
 		return
 	}
+
+	cid := client.ID
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &ownerID,
+		ClientID:    &cid,
+		Action:      audit.ActionClientCreated,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"name": client.Name, "access_mode": client.AccessMode},
+	})
 
 	httpx.Respond(c, http.StatusCreated, CreateClientResponse{
 		Client:       mapClientResponse(client, uris, postLogoutURIs, origins, domains),
@@ -146,6 +159,15 @@ func (h *Handler) UpdateClient(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &ownerID,
+		ClientID:    &id,
+		Action:      audit.ActionClientUpdated,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+	})
+
 	httpx.Respond(c, http.StatusOK, gin.H{"updated": true})
 }
 
@@ -177,6 +199,15 @@ func (h *Handler) RotateSecret(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &ownerID,
+		ClientID:    &id,
+		Action:      audit.ActionClientSecretRotated,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+	})
+
 	httpx.Respond(c, http.StatusOK, RotateSecretResponse{ClientSecret: secret})
 }
 
@@ -206,6 +237,15 @@ func (h *Handler) DeleteClient(c *gin.Context) {
 		h.handleError(c, err)
 		return
 	}
+
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &ownerID,
+		Action:      audit.ActionClientDeleted,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"deleted_client_id": id.String()},
+	})
 
 	httpx.Respond(c, http.StatusOK, gin.H{"deleted": true})
 }
@@ -280,6 +320,16 @@ func (h *Handler) AddMember(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &ownerID,
+		ClientID:    &id,
+		Action:      audit.ActionClientMemberAdded,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"email": req.Email, "status": resp.Status},
+	})
+
 	httpx.Respond(c, http.StatusCreated, resp)
 }
 
@@ -349,6 +399,16 @@ func (h *Handler) RemoveInvite(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &ownerID,
+		ClientID:    &id,
+		Action:      audit.ActionClientInviteRemoved,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"invite_id": inviteID.String()},
+	})
+
 	httpx.Respond(c, http.StatusOK, gin.H{"removed": true})
 }
 
@@ -385,6 +445,16 @@ func (h *Handler) RemoveMember(c *gin.Context) {
 		h.handleError(c, err)
 		return
 	}
+
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &ownerID,
+		ClientID:    &id,
+		Action:      audit.ActionClientMemberRemoved,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"target_user_id": userID.String()},
+	})
 
 	httpx.Respond(c, http.StatusOK, gin.H{"removed": true})
 }

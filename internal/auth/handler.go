@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http"
 
+	"kael/internal/audit"
 	"kael/internal/config"
 	"kael/internal/ctxkeys"
 	"kael/internal/httpx"
@@ -17,10 +18,11 @@ import (
 type Handler struct {
 	service *Service
 	cfg     *config.Config
+	audit   *audit.Service
 }
 
-func NewHandler(service *Service, cfg *config.Config) *Handler {
-	return &Handler{service: service, cfg: cfg}
+func NewHandler(service *Service, cfg *config.Config, auditService *audit.Service) *Handler {
+	return &Handler{service: service, cfg: cfg, audit: auditService}
 }
 
 // Signup registers a new user
@@ -76,6 +78,13 @@ func (h *Handler) Login(c *gin.Context) {
 
 	result, err := h.service.Login(c.Request.Context(), req, deviceID, c.ClientIP(), c.GetHeader("User-Agent"))
 	if err != nil {
+		h.audit.Record(c.Request.Context(), audit.Event{
+			Action:    audit.ActionLoginFailed,
+			Status:    audit.StatusFailure,
+			IPAddress: c.ClientIP(),
+			UserAgent: c.GetHeader("User-Agent"),
+			Metadata:  map[string]any{"email": req.Email, "reason": err.Error()},
+		})
 		h.handleError(c, err)
 		return
 	}
@@ -83,6 +92,16 @@ func (h *Handler) Login(c *gin.Context) {
 	if result.SessionToken != "" && result.DeviceID != "" {
 		SetSessionCookie(c, h.cfg, result.SessionToken, result.DeviceID, result.SessionExpiry)
 	}
+
+	uid := result.User.ID
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &uid,
+		Action:      audit.ActionLoginSuccess,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"mfa_required": result.MFARequired},
+	})
 
 	httpx.Respond(c, http.StatusOK, AuthResponse{
 		User:        mapUser(result.User),
@@ -111,6 +130,13 @@ func (h *Handler) VerifyMFA(c *gin.Context) {
 
 	result, err := h.service.VerifyMFA(c.Request.Context(), req.ChallengeToken, req.Factor, req.Code)
 	if err != nil {
+		h.audit.Record(c.Request.Context(), audit.Event{
+			Action:    audit.ActionMFAFailed,
+			Status:    audit.StatusFailure,
+			IPAddress: c.ClientIP(),
+			UserAgent: c.GetHeader("User-Agent"),
+			Metadata:  map[string]any{"factor": req.Factor, "reason": err.Error()},
+		})
 		h.handleError(c, err)
 		return
 	}
@@ -118,6 +144,16 @@ func (h *Handler) VerifyMFA(c *gin.Context) {
 	if result.SessionToken != "" {
 		SetSessionCookie(c, h.cfg, result.SessionToken, result.DeviceID, result.SessionExpiry)
 	}
+
+	uid := result.User.ID
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &uid,
+		Action:      audit.ActionMFAVerified,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"factor": req.Factor},
+	})
 
 	httpx.Respond(c, http.StatusOK, AuthResponse{
 		User:        mapUser(result.User),
@@ -190,6 +226,13 @@ func (h *Handler) Logout(c *gin.Context) {
 		sessionID, _ := uuid.Parse(sessionIDStr.(string))
 		frontChannelURLs, err := h.service.Logout(c.Request.Context(), userID, sessionID)
 		if err == nil {
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: &userID,
+				Action:      audit.ActionLogout,
+				Status:      audit.StatusSuccess,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+			})
 			ClearSessionCookie(c, h.cfg)
 			httpx.Respond(c, http.StatusOK, gin.H{
 				"logged_out":               true,
@@ -245,6 +288,13 @@ func (h *Handler) PasswordReset(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		Action:    audit.ActionPasswordReset,
+		Status:    audit.StatusSuccess,
+		IPAddress: c.ClientIP(),
+		UserAgent: c.GetHeader("User-Agent"),
+	})
+
 	httpx.Respond(c, http.StatusOK, gin.H{"reset": true})
 }
 
@@ -276,6 +326,14 @@ func (h *Handler) PasswordChange(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      audit.ActionPasswordChanged,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+	})
+
 	httpx.Respond(c, http.StatusOK, gin.H{"updated": true})
 }
 
@@ -306,6 +364,15 @@ func (h *Handler) PasswordSet(c *gin.Context) {
 		h.handleError(c, err)
 		return
 	}
+
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      audit.ActionPasswordChanged,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"initial_set": true},
+	})
 
 	httpx.Respond(c, http.StatusOK, gin.H{"updated": true})
 }

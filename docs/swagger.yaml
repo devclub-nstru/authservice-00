@@ -1,5 +1,27 @@
 basePath: /
 definitions:
+  audit.AuditLog:
+    properties:
+      action:
+        type: string
+      actor_user_id:
+        type: string
+      client_id:
+        type: string
+      created_at:
+        type: string
+      id:
+        type: string
+      ip_address:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      status:
+        type: string
+      user_agent:
+        type: string
+    type: object
   auth.AuthResponse:
     properties:
       mfa_methods:
@@ -147,8 +169,33 @@ definitions:
           type: string
         type: array
     type: object
+  clients.AddMemberRequest:
+    properties:
+      email:
+        type: string
+      role:
+        type: string
+    required:
+    - email
+    type: object
+  clients.AddMemberResponse:
+    properties:
+      invite:
+        $ref: '#/definitions/clients.PendingInvite'
+      member:
+        $ref: '#/definitions/clients.MemberProfile'
+      status:
+        description: '"active" or "pending"'
+        type: string
+    type: object
   clients.ClientResponse:
     properties:
+      access_mode:
+        type: string
+      allowed_domains:
+        items:
+          type: string
+        type: array
       allowed_origins:
         items:
           type: string
@@ -167,6 +214,10 @@ definitions:
         type: string
       name:
         type: string
+      post_logout_redirect_uris:
+        items:
+          type: string
+        type: array
       redirect_uris:
         items:
           type: string
@@ -176,6 +227,12 @@ definitions:
     type: object
   clients.CreateClientRequest:
     properties:
+      access_mode:
+        type: string
+      allowed_domains:
+        items:
+          type: string
+        type: array
       allowed_origins:
         items:
           type: string
@@ -188,6 +245,10 @@ definitions:
         type: string
       name:
         type: string
+      post_logout_redirect_uris:
+        items:
+          type: string
+        type: array
       redirect_uris:
         items:
           type: string
@@ -219,6 +280,19 @@ definitions:
       user_id:
         type: string
     type: object
+  clients.PendingInvite:
+    properties:
+      client_id:
+        type: string
+      created_at:
+        type: string
+      email:
+        type: string
+      id:
+        type: string
+      role:
+        type: string
+    type: object
   clients.RotateSecretResponse:
     properties:
       client_secret:
@@ -226,6 +300,12 @@ definitions:
     type: object
   clients.UpdateClientRequest:
     properties:
+      access_mode:
+        type: string
+      allowed_domains:
+        items:
+          type: string
+        type: array
       allowed_origins:
         items:
           type: string
@@ -238,6 +318,10 @@ definitions:
         type: string
       name:
         type: string
+      post_logout_redirect_uris:
+        items:
+          type: string
+        type: array
       redirect_uris:
         items:
           type: string
@@ -444,6 +528,13 @@ definitions:
           $ref: '#/definitions/oidc.JWK'
         type: array
     type: object
+  oidc.OAuth2ErrorResponse:
+    properties:
+      error:
+        type: string
+      error_description:
+        type: string
+    type: object
   oidc.TokenResponse:
     properties:
       access_token:
@@ -453,6 +544,8 @@ definitions:
       id_token:
         type: string
       refresh_token:
+        type: string
+      scope:
         type: string
       token_type:
         type: string
@@ -1197,6 +1290,45 @@ paths:
       summary: Unassign user group
       tags:
       - rbac
+  /audit-logs/me:
+    get:
+      description: Retrieve paginated security audit events for the currently authenticated
+        user
+      parameters:
+      - description: Page size (default 50, max 200)
+        in: query
+        name: limit
+        type: integer
+      - description: Pagination offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                data:
+                  items:
+                    $ref: '#/definitions/audit.AuditLog'
+                  type: array
+              type: object
+        "401":
+          description: Unauthorized
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                error:
+                  $ref: '#/definitions/httpx.ErrorResponse'
+              type: object
+      summary: List my audit logs
+      tags:
+      - audit
   /auth/email/resend:
     post:
       consumes:
@@ -1838,6 +1970,185 @@ paths:
       summary: Update client
       tags:
       - clients
+  /clients/{id}/audit-logs:
+    get:
+      description: Retrieve paginated security audit events for an OAuth client owned
+        by the current user
+      parameters:
+      - description: Client UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Page size (default 50, max 200)
+        in: query
+        name: limit
+        type: integer
+      - description: Pagination offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                data:
+                  items:
+                    $ref: '#/definitions/audit.AuditLog'
+                  type: array
+              type: object
+        "401":
+          description: Unauthorized
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                error:
+                  $ref: '#/definitions/httpx.ErrorResponse'
+              type: object
+        "403":
+          description: Forbidden
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                error:
+                  $ref: '#/definitions/httpx.ErrorResponse'
+              type: object
+        "404":
+          description: Not Found
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                error:
+                  $ref: '#/definitions/httpx.ErrorResponse'
+              type: object
+      summary: List client audit logs
+      tags:
+      - audit
+  /clients/{id}/invites:
+    get:
+      description: List pre-authorized emails awaiting user signup for a client
+      parameters:
+      - description: Client UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                data:
+                  items:
+                    $ref: '#/definitions/clients.PendingInvite'
+                  type: array
+              type: object
+      summary: List pending invites
+      tags:
+      - clients
+  /clients/{id}/invites/{inviteId}:
+    delete:
+      description: Revoke a pre-authorized email from a client
+      parameters:
+      - description: Client UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Invite UUID
+        in: path
+        name: inviteId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                data:
+                  additionalProperties:
+                    type: boolean
+                  type: object
+              type: object
+        "404":
+          description: Not Found
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                error:
+                  $ref: '#/definitions/httpx.ErrorResponse'
+              type: object
+      summary: Remove pending invite
+      tags:
+      - clients
+  /clients/{id}/members:
+    post:
+      consumes:
+      - application/json
+      description: Grant a user access to a client by email (active if account exists,
+        pending invite otherwise)
+      parameters:
+      - description: Client UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Member email and optional role
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/clients.AddMemberRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/clients.AddMemberResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                error:
+                  $ref: '#/definitions/httpx.ErrorResponse'
+              type: object
+        "409":
+          description: Conflict
+          schema:
+            allOf:
+            - $ref: '#/definitions/httpx.Response'
+            - properties:
+                error:
+                  $ref: '#/definitions/httpx.ErrorResponse'
+              type: object
+      summary: Add member or pre-authorize email
+      tags:
+      - clients
   /clients/{id}/members/{userId}:
     delete:
       description: Revoke a user's membership from a client
@@ -2433,12 +2744,21 @@ paths:
     post:
       consumes:
       - application/x-www-form-urlencoded
-      description: Inspect an access token — returns active status and claims
+      description: Inspect an access token (requires client authentication via HTTP
+        Basic Auth or client_id/client_secret)
       parameters:
       - description: The access token to introspect
         in: formData
         name: token
         required: true
+        type: string
+      - description: Client ID (or via HTTP Basic Auth)
+        in: formData
+        name: client_id
+        type: string
+      - description: Client secret (or via HTTP Basic Auth)
+        in: formData
+        name: client_secret
         type: string
       produces:
       - application/json
@@ -2450,12 +2770,11 @@ paths:
         "400":
           description: Bad Request
           schema:
-            allOf:
-            - $ref: '#/definitions/httpx.Response'
-            - properties:
-                error:
-                  $ref: '#/definitions/httpx.ErrorResponse'
-              type: object
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
       summary: Token Introspection
       tags:
       - oidc
@@ -2513,12 +2832,21 @@ paths:
     post:
       consumes:
       - application/x-www-form-urlencoded
-      description: Revoke an access or refresh token
+      description: Revoke an access or refresh token (requires client authentication
+        via HTTP Basic Auth or client_id/client_secret)
       parameters:
       - description: Token to revoke
         in: formData
         name: token
         required: true
+        type: string
+      - description: Client ID (or via HTTP Basic Auth)
+        in: formData
+        name: client_id
+        type: string
+      - description: Client secret (or via HTTP Basic Auth)
+        in: formData
+        name: client_secret
         type: string
       produces:
       - application/json
@@ -2526,14 +2854,17 @@ paths:
         "200":
           description: OK
           schema:
-            allOf:
-            - $ref: '#/definitions/httpx.Response'
-            - properties:
-                data:
-                  additionalProperties:
-                    type: boolean
-                  type: object
-              type: object
+            additionalProperties:
+              type: boolean
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
       summary: Revoke Token
       tags:
       - oidc
@@ -2542,7 +2873,8 @@ paths:
       consumes:
       - application/x-www-form-urlencoded
       description: Exchange an authorization code for tokens, or refresh an access
-        token using a refresh token
+        token using a refresh token. Supports client_secret_basic (HTTP Basic Auth)
+        and client_secret_post.
       parameters:
       - description: Grant type (authorization_code or refresh_token)
         in: formData
@@ -2558,12 +2890,11 @@ paths:
         in: formData
         name: redirect_uri
         type: string
-      - description: Client ID
+      - description: Client ID (or via HTTP Basic Auth)
         in: formData
         name: client_id
-        required: true
         type: string
-      - description: Client secret (required for confidential clients)
+      - description: Client secret (or via HTTP Basic Auth)
         in: formData
         name: client_secret
         type: string
@@ -2585,18 +2916,21 @@ paths:
         "400":
           description: Bad Request
           schema:
-            allOf:
-            - $ref: '#/definitions/httpx.Response'
-            - properties:
-                error:
-                  $ref: '#/definitions/httpx.ErrorResponse'
-              type: object
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
       summary: OIDC Token
       tags:
       - oidc
   /oidc/userinfo:
     get:
-      description: Return user profile data based on access token
+      description: Return user profile data based on access token and granted scopes
       produces:
       - application/json
       responses:
@@ -2607,12 +2941,11 @@ paths:
         "401":
           description: Unauthorized
           schema:
-            allOf:
-            - $ref: '#/definitions/httpx.Response'
-            - properties:
-                error:
-                  $ref: '#/definitions/httpx.ErrorResponse'
-              type: object
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/oidc.OAuth2ErrorResponse'
       summary: OIDC UserInfo
       tags:
       - oidc

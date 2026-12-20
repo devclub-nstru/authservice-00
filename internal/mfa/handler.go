@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"kael/internal/audit"
 	"kael/internal/config"
 	"kael/internal/ctxkeys"
 	"kael/internal/email"
@@ -22,6 +23,7 @@ type Handler struct {
 	users   *users.Repository
 	cfg     *config.Config
 	asynq   *asynq.Client
+	audit   *audit.Service
 	totpKey []byte
 }
 
@@ -33,7 +35,7 @@ type EmailVerifyRequest struct {
 	Code string `json:"code" binding:"required"`
 }
 
-func NewHandler(repo *Repository, usersRepo *users.Repository, cfg *config.Config, asynqClient *asynq.Client) (*Handler, error) {
+func NewHandler(repo *Repository, usersRepo *users.Repository, cfg *config.Config, asynqClient *asynq.Client, auditService *audit.Service) (*Handler, error) {
 	var key []byte
 	var err error
 	if cfg.TOTPEncryptionKey != "" {
@@ -42,7 +44,7 @@ func NewHandler(repo *Repository, usersRepo *users.Repository, cfg *config.Confi
 			return nil, err
 		}
 	}
-	return &Handler{repo: repo, users: usersRepo, cfg: cfg, asynq: asynqClient, totpKey: key}, nil
+	return &Handler{repo: repo, users: usersRepo, cfg: cfg, asynq: asynqClient, audit: auditService, totpKey: key}, nil
 }
 
 // EnableTOTP generates a new TOTP secret
@@ -142,6 +144,15 @@ func (h *Handler) VerifyTOTP(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      audit.ActionMFAEnabled,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"factor": "totp"},
+	})
+
 	httpx.Respond(c, http.StatusOK, gin.H{"enabled": true})
 }
 
@@ -163,6 +174,15 @@ func (h *Handler) DisableTOTP(c *gin.Context) {
 		httpx.RespondError(c, http.StatusInternalServerError, "totp_disable_failed", err.Error(), nil)
 		return
 	}
+
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      audit.ActionMFADisabled,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"factor": "totp"},
+	})
 
 	httpx.Respond(c, http.StatusOK, gin.H{"disabled": true})
 }
@@ -249,6 +269,15 @@ func (h *Handler) VerifyEmail(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      audit.ActionMFAEnabled,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"factor": "email"},
+	})
+
 	httpx.Respond(c, http.StatusOK, gin.H{"enabled": true})
 }
 
@@ -270,6 +299,15 @@ func (h *Handler) DisableEmail(c *gin.Context) {
 		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_disable_failed", err.Error(), nil)
 		return
 	}
+
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      audit.ActionMFADisabled,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"factor": "email"},
+	})
 
 	httpx.Respond(c, http.StatusOK, gin.H{"disabled": true})
 }

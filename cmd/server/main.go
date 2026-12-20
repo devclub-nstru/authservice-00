@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"log"
 	"time"
 
+	"kael/internal/audit"
 	"kael/internal/auth"
 	"kael/internal/clients"
 	"kael/internal/config"
@@ -20,6 +22,7 @@ import (
 	"kael/internal/users"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // @title           Kael API
@@ -59,6 +62,15 @@ func main() {
 	clientsRepo := clients.NewRepository(pool)
 	oidcRepo := oidc.NewRepository(pool)
 	rbacRepo := rbac.NewRepository(pool)
+	auditRepo := audit.NewRepository(pool)
+	auditService := audit.NewService(auditRepo, func(ctx context.Context, clientPK uuid.UUID) (uuid.UUID, error) {
+		cl, err := clientsRepo.FindByID(ctx, clientPK)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		return cl.OwnerID, nil
+	})
+	auditHandler := audit.NewHandler(auditService)
 
 	oauthService := oauth.NewService(cfg, oauthRepo, usersRepo, redisClient)
 	authService, err := auth.NewService(cfg, usersRepo, sessionsService, mfaRepo, tokensRepo, oauthService, clientsRepo, oidcRepo, asynqClient)
@@ -66,21 +78,21 @@ func main() {
 		log.Fatal("Unable to initialize auth service:", err)
 	}
 	clientsService := clients.NewService(clientsRepo, usersRepo, redisClient, oidcRepo)
-	clientsHandler := clients.NewHandler(clientsService)
+	clientsHandler := clients.NewHandler(clientsService, auditService)
 	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo)
 	if err != nil {
 		log.Fatal("Unable to initialize OIDC service:", err)
 	}
 	authService.SetSLOHandler(oidcService)
-	oidcHandler := oidc.NewHandler(oidcService, cfg, sessionsService)
+	oidcHandler := oidc.NewHandler(oidcService, cfg, sessionsService, auditService)
 
 	rbacService := rbac.NewService(rbacRepo, usersRepo)
 	rbacHandler := rbac.NewHandler(rbacService)
 
-	authHandler := auth.NewHandler(authService, cfg)
+	authHandler := auth.NewHandler(authService, cfg, auditService)
 	oauthHandler := oauth.NewHandler(oauthService, authService, cfg)
 	sessionsHandler := sessions.NewHandler(sessionsService)
-	mfaHandler, err := mfa.NewHandler(mfaRepo, usersRepo, cfg, asynqClient)
+	mfaHandler, err := mfa.NewHandler(mfaRepo, usersRepo, cfg, asynqClient, auditService)
 	if err != nil {
 		log.Fatal("Unable to initialize mfa handler:", err)
 	}
@@ -103,6 +115,10 @@ func main() {
 	clients.RegisterRoutes(r, clientsHandler, middleware.RequireSession(cfg, sessionsService),
 		middleware.RateLimit("rl:clients:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
 		middleware.RateLimit("rl:clients:ip", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+	)
+	audit.RegisterRoutes(r, auditHandler, middleware.RequireSession(cfg, sessionsService),
+		middleware.RateLimit("rl:audit:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
+		middleware.RateLimit("rl:audit:ip", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 	oidc.RegisterRoutes(r, oidcHandler, cfg)
 	rbac.RegisterRoutes(r, rbacHandler, clientsRepo, cfg)
