@@ -33,9 +33,12 @@ const (
 	ActionClientInviteRemoved = "client.invite_removed"
 
 	// OIDC events
-	ActionOIDCAccessDenied = "oidc.access_denied"
-	ActionOIDCTokenRevoked = "oidc.token_revoked"
-	ActionOIDCLogout       = "oidc.logout"
+	ActionOIDCAccessDenied    = "oidc.access_denied"
+	ActionOIDCAppAuthorized   = "oidc.app_authorized"
+	ActionOIDCAppDenied       = "oidc.app_denied"
+	ActionOIDCAppDisconnected = "oidc.app_disconnected"
+	ActionOIDCTokenRevoked    = "oidc.token_revoked"
+	ActionOIDCLogout          = "oidc.logout"
 )
 
 type AuditLog struct {

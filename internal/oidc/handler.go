@@ -204,6 +204,21 @@ func (h *Handler) SubmitConsent(c *gin.Context) {
 		return
 	}
 
+	action := audit.ActionOIDCAppAuthorized
+	status := audit.StatusSuccess
+	if req.Decision == "deny" {
+		action = audit.ActionOIDCAppDenied
+		status = audit.StatusFailure
+	}
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      action,
+		Status:      status,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"transaction_id": req.TransactionID, "decision": req.Decision},
+	})
+
 	httpx.Respond(c, http.StatusOK, resp)
 }
 

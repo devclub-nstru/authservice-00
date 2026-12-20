@@ -502,6 +502,15 @@ func (h *Handler) DisconnectClient(c *gin.Context) {
 		return
 	}
 
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		ClientID:    &clientID,
+		Action:      audit.ActionOIDCAppDisconnected,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+	})
+
 	httpx.Respond(c, http.StatusOK, gin.H{"disconnected": true})
 }
 
