@@ -185,7 +185,16 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 	account, err := s.repo.FindByProviderUserID(ctx, userInfo.Provider, userInfo.ProviderUserID)
 	if err == nil {
 		user, err := s.usersRepo.FindByID(ctx, account.UserID)
-		return user, false, err
+		if err != nil {
+			return nil, false, err
+		}
+		if !user.EmailVerified && userInfo.EmailVerified {
+			if err := s.usersRepo.VerifyEmail(ctx, user.ID); err != nil {
+				return nil, false, err
+			}
+			user.EmailVerified = true
+		}
+		return user, false, nil
 	}
 
 	if s.cfg.OAuthAutoLink && userInfo.EmailVerified {
@@ -198,10 +207,16 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 				Email:          &userInfo.Email,
 				EmailVerified:  userInfo.EmailVerified,
 			})
-			if err == nil && !user.EmailVerified {
-				_ = s.usersRepo.VerifyEmail(ctx, user.ID)
+			if err != nil {
+				return nil, false, err
 			}
-			return user, false, err
+			if !user.EmailVerified {
+				if err := s.usersRepo.VerifyEmail(ctx, user.ID); err != nil {
+					return nil, false, err
+				}
+				user.EmailVerified = true
+			}
+			return user, false, nil
 		}
 	}
 
