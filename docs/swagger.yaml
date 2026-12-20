@@ -168,6 +168,8 @@ definitions:
         items:
           type: string
         type: array
+      pending_email:
+        type: string
     type: object
   clients.AddMemberRequest:
     properties:

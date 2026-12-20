@@ -4302,6 +4302,9 @@
                     "items": {
                         "type": "string"
                     }
+                },
+                "pending_email": {
+                    "type": "string"
                 }
             }
         },

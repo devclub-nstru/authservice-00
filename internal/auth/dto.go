@@ -62,6 +62,7 @@ type MFATriggerRequest struct {
 type UserResponse struct {
 	ID            string                    `json:"id"`
 	Email         string                    `json:"email"`
+	PendingEmail  *string                   `json:"pending_email,omitempty"`
 	EmailVerified bool                      `json:"email_verified"`
 	Name          *string                   `json:"name,omitempty"`
 	AvatarURL     *string                   `json:"avatar_url,omitempty"`
@@ -91,6 +92,7 @@ func mapUser(user *users.User) UserResponse {
 	return UserResponse{
 		ID:            user.ID.String(),
 		Email:         user.Email,
+		PendingEmail:  user.PendingEmail,
 		EmailVerified: user.EmailVerified,
 		Name:          user.Name,
 		AvatarURL:     user.AvatarURL,

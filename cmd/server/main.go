@@ -99,7 +99,7 @@ func main() {
 	authHandler := auth.NewHandler(authService, cfg, auditService)
 	oauthHandler := oauth.NewHandler(oauthService, authService, cfg, auditService)
 	sessionsHandler := sessions.NewHandler(sessionsService)
-	mfaHandler, err := mfa.NewHandler(mfaRepo, usersRepo, cfg, asynqClient, auditService)
+	mfaHandler, err := mfa.NewHandler(mfaRepo, usersRepo, cfg, redisClient, asynqClient, auditService)
 	if err != nil {
 		log.Fatal("Unable to initialize mfa handler:", err)
 	}

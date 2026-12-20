@@ -37,8 +37,58 @@ func (r *Repository) CreateEmailVerificationTx(ctx context.Context, tx pgx.Tx, u
 	return err
 }
 
-func (r *Repository) ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, error) {
-	return r.consumeToken(ctx, "email_verification_tokens", tokenHash)
+func (r *Repository) CreateEmailChangeVerification(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time) error {
+	query := `
+		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, target_email)
+		VALUES ($1, $2, $3, $4)`
+	_, err := r.db.Exec(ctx, query, userID, tokenHash, expiresAt, targetEmail)
+	return err
+}
+
+func (r *Repository) ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, *string, error) {
+	query := `
+		SELECT id, user_id, target_email, expires_at, used_at
+		FROM email_verification_tokens
+		WHERE token_hash = $1
+		FOR UPDATE`
+
+	var (
+		id          uuid.UUID
+		userID      uuid.UUID
+		targetEmail *string
+		expiresAt   time.Time
+		usedAt      *time.Time
+	)
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, nil, err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	row := tx.QueryRow(ctx, query, tokenHash)
+	if err := row.Scan(&id, &userID, &targetEmail, &expiresAt, &usedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, nil, ErrTokenInvalid
+		}
+		return uuid.Nil, nil, err
+	}
+
+	if usedAt != nil || time.Now().After(expiresAt) {
+		return uuid.Nil, nil, ErrTokenInvalid
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE email_verification_tokens SET used_at = $2 WHERE id = $1`, id, time.Now()); err != nil {
+		return uuid.Nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, nil, err
+	}
+
+	return userID, targetEmail, nil
 }
 
 func (r *Repository) CreatePasswordReset(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {

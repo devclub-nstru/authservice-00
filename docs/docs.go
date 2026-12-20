@@ -4309,6 +4309,9 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                },
+                "pending_email": {
+                    "type": "string"
                 }
             }
         },

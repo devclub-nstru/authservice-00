@@ -9,6 +9,7 @@ import (
 type User struct {
 	ID              uuid.UUID  `json:"id"`
 	Email           string     `json:"email"`
+	PendingEmail    *string    `json:"pending_email,omitempty"`
 	EmailVerified   bool       `json:"email_verified"`
 	PasswordHash    *string    `json:"-"`
 	PasswordEnabled bool       `json:"password_enabled"`

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"kael/internal/clients"
@@ -581,9 +582,19 @@ func (s *Service) SetPassword(ctx context.Context, userID uuid.UUID, password st
 
 func (s *Service) VerifyEmail(ctx context.Context, token string) error {
 	hash := security.HashToken(token)
-	userID, err := s.tokensRepo.ConsumeEmailVerification(ctx, hash)
+	userID, targetEmail, err := s.tokensRepo.ConsumeEmailVerification(ctx, hash)
 	if err != nil {
 		return err
+	}
+	if targetEmail != nil && *targetEmail != "" {
+		if err := s.usersRepo.ConfirmPendingEmail(ctx, userID, *targetEmail); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return ErrUserExists
+			}
+			return err
+		}
+		return nil
 	}
 	return s.usersRepo.VerifyEmail(ctx, userID)
 }
@@ -600,19 +611,39 @@ func (s *Service) ResendVerification(ctx context.Context, emailAddr string) erro
 }
 
 func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr string) error {
+	emailAddr = strings.TrimSpace(emailAddr)
+	user, err := s.usersRepo.FindByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(user.Email, emailAddr) {
+		return nil
+	}
 	if existing, err := s.usersRepo.FindByEmail(ctx, emailAddr); err == nil {
 		if existing.ID != userID {
 			return ErrUserExists
 		}
 	}
-	if err := s.usersRepo.UpdateEmail(ctx, userID, emailAddr); err != nil {
+	if err := s.usersRepo.SetPendingEmail(ctx, userID, emailAddr); err != nil {
 		return err
 	}
-	user, err := s.usersRepo.FindByID(ctx, userID)
+
+	verifyToken, err := security.GenerateToken(32)
 	if err != nil {
 		return err
 	}
-	return s.sendVerificationEmail(ctx, user)
+	hash := security.HashToken(verifyToken)
+	expires := time.Now().Add(emailVerificationTTL)
+	if err := s.tokensRepo.CreateEmailChangeVerification(ctx, userID, emailAddr, hash, expires); err != nil {
+		return err
+	}
+
+	verifyURL := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, verifyToken)
+	return s.enqueueEmail(ctx, ques.TaskEmailVerification, email.TaskPayload{
+		To:      emailAddr,
+		Subject: "Confirm your new email address",
+		Text:    fmt.Sprintf("Confirm your new email address: %s", verifyURL),
+	})
 }
 
 func (s *Service) EnableEmailMFA(ctx context.Context, userID uuid.UUID) error {
