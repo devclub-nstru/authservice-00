@@ -66,7 +66,11 @@ type Config struct {
 	RBACRateLimitPerMinute          int
 	SessionRateLimitPerMinute       int
 
-	AsynqWorkerConcurrency  int
+	AsynqWorkerConcurrency int
+	CleanupFastCron        string
+	CleanupDailyCron       string
+	CleanupFastRetention   time.Duration
+	CleanupDailyRetention  time.Duration
 
 	OIDCPrivateKeyPath  string
 	OIDCCodeTTL         time.Duration
@@ -138,7 +142,11 @@ func Load() (*Config, error) {
 		RBACRateLimitPerMinute:          getInt("RBAC_RATE_LIMIT_PER_MINUTE", 100),
 		SessionRateLimitPerMinute:       getInt("SESSION_RATE_LIMIT_PER_MINUTE", 30),
 
-		AsynqWorkerConcurrency:  getInt("ASYNQ_WORKER_CONCURRENCY", 10),
+		AsynqWorkerConcurrency: getInt("ASYNQ_WORKER_CONCURRENCY", 10),
+		CleanupFastCron:        getString("CLEANUP_FAST_CRON", "*/30 * * * *"),
+		CleanupDailyCron:       getString("CLEANUP_DAILY_CRON", "0 3 * * *"),
+		CleanupFastRetention:   getDuration("CLEANUP_FAST_RETENTION", time.Hour),
+		CleanupDailyRetention:  getDuration("CLEANUP_DAILY_RETENTION", 7*24*time.Hour),
 
 		OIDCPrivateKeyPath:  getString("OIDC_PRIVATE_KEY_PATH", ".keys/oidc_private.pem"),
 		OIDCCodeTTL:         getDuration("OIDC_CODE_TTL", 5*time.Minute),

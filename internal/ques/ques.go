@@ -19,6 +19,9 @@ const (
 	TaskEmailVerification = "email:verification"
 	TaskPasswordReset     = "email:password_reset"
 	TaskEmailOTP          = "email:otp"
+
+	TaskCleanupFast  = "cleanup:fast"
+	TaskCleanupDaily = "cleanup:daily"
 )
 
 func RedisClientOpt(cfg *config.Config) (asynq.RedisClientOpt, error) {
@@ -65,4 +68,13 @@ func NewServer(cfg *config.Config) (*asynq.Server, error) {
 			QueueLow:      1,
 		},
 	}), nil
+}
+
+func NewScheduler(cfg *config.Config) (*asynq.Scheduler, error) {
+	opt, err := RedisClientOpt(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return asynq.NewScheduler(opt, nil), nil
 }
