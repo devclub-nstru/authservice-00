@@ -122,6 +122,10 @@ func main() {
 	)
 	oidc.RegisterRoutes(r, oidcHandler, cfg)
 	rbac.RegisterRoutes(r, rbacHandler, clientsRepo, cfg)
+	rbac.RegisterConsoleRoutes(r, rbacHandler, clientsRepo, middleware.RequireSession(cfg, sessionsService),
+		middleware.RateLimit("rl:clients:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
+		middleware.RateLimit("rl:clients:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+	)
 
 	log.Printf("Server starting on port %s", cfg.Port)
 	if err := r.Run(":" + cfg.Port); err != nil {

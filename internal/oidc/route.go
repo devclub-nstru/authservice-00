@@ -27,6 +27,7 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config) {
 	group.GET("/consent/details", browserFlood, handler.GetConsentDetails)
 	group.POST("/consent", browserFlood, handler.SubmitConsent)
 	group.GET("/logout", browserFlood, handler.OIDCLogout)
+	group.POST("/logout/client", browserFlood, handler.LogoutClient)
 
 	// Confidential server-to-server OIDC routes:
 	// Do NOT key on unauthenticated client_id; invalid client secrets hit the IP failure bucket,

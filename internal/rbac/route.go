@@ -1,13 +1,54 @@
 package rbac
 
 import (
-	"kael/internal/clients"
-	"kael/internal/config"
-	"kael/internal/middleware"
+	"net/http"
 	"time"
 
+	"kael/internal/clients"
+	"kael/internal/config"
+	"kael/internal/ctxkeys"
+	"kael/internal/httpx"
+	"kael/internal/middleware"
+
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
+
+func requireClientOwner(clientsRepo *clients.Repository) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		userIDStr, exists := c.Get(ctxkeys.UserIDKey)
+		if !exists {
+			httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
+			c.Abort()
+			return
+		}
+		ownerID, err := uuid.Parse(userIDStr.(string))
+		if err != nil {
+			httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "invalid user ID", nil)
+			c.Abort()
+			return
+		}
+		clientID, err := uuid.Parse(c.Param("id"))
+		if err != nil {
+			httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid client id", nil)
+			c.Abort()
+			return
+		}
+		client, err := clientsRepo.FindByID(c.Request.Context(), clientID)
+		if err != nil {
+			httpx.RespondError(c, http.StatusNotFound, "client_not_found", "client not found", nil)
+			c.Abort()
+			return
+		}
+		if client.OwnerID != ownerID {
+			httpx.RespondError(c, http.StatusForbidden, "not_owner", "not the client owner", nil)
+			c.Abort()
+			return
+		}
+		c.Set(ctxkeys.ClientIDKey, client.ID.String())
+		c.Next()
+	}
+}
 
 func RegisterRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Repository, cfg *config.Config) {
 	m2m := r.Group("/api/v1/m2m/rbac")
@@ -34,5 +75,28 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Reposi
 		m2m.POST("/users/assign", handler.AssignUserGroup)
 		m2m.POST("/users/unassign", handler.UnassignUserGroup)
 		m2m.GET("/users/permissions", handler.GetUserPermissions)
+	}
+}
+
+// RegisterConsoleRoutes exposes owner-authenticated RBAC endpoints for the Console UI.
+func RegisterConsoleRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Repository, authMiddleware, rlUser, rlIP gin.HandlerFunc) {
+	console := r.Group("/clients/:id/rbac")
+	console.Use(authMiddleware, rlUser, rlIP, requireClientOwner(clientsRepo))
+	{
+		console.POST("/permissions", handler.CreatePermission)
+		console.GET("/permissions", handler.ListPermissions)
+		console.GET("/permissions/:itemId", handler.GetPermission)
+		console.PUT("/permissions/:itemId", handler.UpdatePermission)
+		console.DELETE("/permissions/:itemId", handler.DeletePermission)
+
+		console.POST("/groups", handler.CreateGroup)
+		console.GET("/groups", handler.ListGroups)
+		console.GET("/groups/:itemId", handler.GetGroup)
+		console.PUT("/groups/:itemId", handler.UpdateGroup)
+		console.DELETE("/groups/:itemId", handler.DeleteGroup)
+
+		console.POST("/users/assign", handler.AssignUserGroup)
+		console.POST("/users/unassign", handler.UnassignUserGroup)
+		console.GET("/users/permissions", handler.GetUserPermissions)
 	}
 }

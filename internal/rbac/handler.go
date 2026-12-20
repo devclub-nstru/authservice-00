@@ -32,6 +32,13 @@ func getClientID(c *gin.Context) (uuid.UUID, bool) {
 	return clientID, true
 }
 
+func resourceID(c *gin.Context) (uuid.UUID, error) {
+	if raw := c.Param("itemId"); raw != "" {
+		return uuid.Parse(raw)
+	}
+	return uuid.Parse(c.Param("id"))
+}
+
 // --- Permissions ---
 
 // CreatePermission creates a new client permission
@@ -79,7 +86,7 @@ func (h *Handler) GetPermission(c *gin.Context) {
 	if !ok {
 		return
 	}
-	permID, err := uuid.Parse(c.Param("id"))
+	permID, err := resourceID(c)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid permission ID", nil)
 		return
@@ -137,7 +144,7 @@ func (h *Handler) UpdatePermission(c *gin.Context) {
 	if !ok {
 		return
 	}
-	permID, err := uuid.Parse(c.Param("id"))
+	permID, err := resourceID(c)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid permission ID", nil)
 		return
@@ -169,7 +176,7 @@ func (h *Handler) DeletePermission(c *gin.Context) {
 	if !ok {
 		return
 	}
-	permID, err := uuid.Parse(c.Param("id"))
+	permID, err := resourceID(c)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid permission ID", nil)
 		return
@@ -228,7 +235,7 @@ func (h *Handler) GetGroup(c *gin.Context) {
 	if !ok {
 		return
 	}
-	groupID, err := uuid.Parse(c.Param("id"))
+	groupID, err := resourceID(c)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid group ID", nil)
 		return
@@ -286,7 +293,7 @@ func (h *Handler) UpdateGroup(c *gin.Context) {
 	if !ok {
 		return
 	}
-	groupID, err := uuid.Parse(c.Param("id"))
+	groupID, err := resourceID(c)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid group ID", nil)
 		return
@@ -318,7 +325,7 @@ func (h *Handler) DeleteGroup(c *gin.Context) {
 	if !ok {
 		return
 	}
-	groupID, err := uuid.Parse(c.Param("id"))
+	groupID, err := resourceID(c)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid group ID", nil)
 		return

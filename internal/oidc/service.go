@@ -737,6 +737,14 @@ func (s *Service) Logout(ctx context.Context, accessToken string) error {
 	return s.repo.RevokeTokensByUserAndClient(ctx, token.UserID, token.ClientPK)
 }
 
+func (s *Service) LogoutClientForUser(ctx context.Context, userID uuid.UUID, clientID string) error {
+	client, err := s.clientRepo.FindByClientID(ctx, clientID)
+	if err != nil {
+		return ErrInvalidClient
+	}
+	return s.repo.RevokeTokensByUserAndClient(ctx, userID, client.ID)
+}
+
 func (s *Service) JWKS() *JWKSDocument {
 	return BuildJWKS(s.keyPair)
 }

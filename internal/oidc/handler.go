@@ -56,7 +56,7 @@ func (h *Handler) Authorize(c *gin.Context) {
 	responseType := c.Query("response_type")
 
 	if txID == "" && (clientID == "" || redirectURI == "" || responseType == "") {
-		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", "client_id, redirect_uri, and response_type are required", nil)
+		h.redirectFrontendError(c, "invalid_request", "client_id, redirect_uri, and response_type are required")
 		return
 	}
 
@@ -92,11 +92,11 @@ func (h *Handler) Authorize(c *gin.Context) {
 			)
 			c.Redirect(http.StatusFound, mfaURL)
 		case ErrInvalidClient, ErrInvalidRedirectURI:
-			httpx.RespondError(c, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+			h.redirectFrontendError(c, "invalid_request", err.Error())
 		case ErrTransactionConsumed, ErrTransactionExpired, ErrTransactionInvalid:
-			httpx.RespondError(c, http.StatusBadRequest, "invalid_transaction", err.Error(), nil)
+			h.redirectFrontendError(c, "invalid_transaction", err.Error())
 		default:
-			httpx.RespondError(c, http.StatusBadRequest, "authorize_error", err.Error(), nil)
+			h.redirectFrontendError(c, "authorize_error", err.Error())
 		}
 		return
 	}
@@ -105,7 +105,7 @@ func (h *Handler) Authorize(c *gin.Context) {
 	case "redirect_client":
 		redirectURL, err := url.Parse(result.RedirectURI)
 		if err != nil {
-			httpx.RespondError(c, http.StatusInternalServerError, "redirect_error", "invalid redirect URI", nil)
+			h.redirectFrontendError(c, "redirect_error", "invalid redirect URI")
 			return
 		}
 
@@ -138,7 +138,7 @@ func (h *Handler) Authorize(c *gin.Context) {
 		c.Redirect(http.StatusFound, buildErrorRedirectURL(result.RedirectURI, result.Error, result.ErrorDescription, result.State))
 
 	default:
-		httpx.RespondError(c, http.StatusInternalServerError, "server_error", "unknown authorize state", nil)
+		h.redirectFrontendError(c, "server_error", "unknown authorize state")
 	}
 }
 
@@ -405,79 +405,84 @@ func (h *Handler) Logout(c *gin.Context) {
 // @Param        state query string false "State parameter to return"
 // @Success      302 "Redirect to post_logout_redirect_uri or login page"
 // @Router       /oidc/logout [get]
+func (h *Handler) redirectFrontendError(c *gin.Context, code string, message string) {
+	u, _ := url.Parse(h.cfg.FrontendBaseURL + "/error")
+	q := u.Query()
+	q.Set("code", code)
+	q.Set("message", message)
+	u.RawQuery = q.Encode()
+	c.Redirect(http.StatusFound, u.String())
+}
+
 func (h *Handler) OIDCLogout(c *gin.Context) {
 	idTokenHint := c.Query("id_token_hint")
 	postLogoutRedirectURI := c.Query("post_logout_redirect_uri")
 	state := c.Query("state")
 
-	// Require a valid id_token_hint for automatic GET-based RP-Initiated Logout
-	// to prevent cross-site logout CSRF (e.g. <img src=".../oidc/logout">).
-	if idTokenHint == "" {
-		c.Redirect(http.StatusFound, h.cfg.FrontendBaseURL+"/logout")
-		return
-	}
+	logoutURL, _ := url.Parse(h.cfg.FrontendBaseURL + "/logout")
+	q := logoutURL.Query()
 
-	claims, err := h.service.VerifyIDToken(idTokenHint)
-	if err != nil {
-		c.Redirect(http.StatusFound, h.cfg.FrontendBaseURL+"/logout")
-		return
-	}
-
-	clientID := claims.Aud
-	var sessionID uuid.UUID
-	var userID uuid.UUID
-
-	if claims.Sid != "" {
-		sessionID, _ = uuid.Parse(claims.Sid)
-	}
-	if claims.Sub != "" {
-		userID, _ = uuid.Parse(claims.Sub)
-	}
-
-	// Fallback to platform session cookie only if sid wasn't in token and cookie user matches token sub
-	if sessionID == uuid.Nil {
-		cookieUserID, cookieSessionID, cookieErr := h.resolveSession(c)
-		if cookieErr == nil && (userID == uuid.Nil || cookieUserID == userID) {
-			userID = cookieUserID
-			sessionID = cookieSessionID
+	if idTokenHint != "" {
+		claims, err := h.service.VerifyIDToken(idTokenHint)
+		if err != nil {
+			h.redirectFrontendError(c, "invalid_id_token_hint", "invalid id_token_hint")
+			return
 		}
-	}
-
-	if sessionID != uuid.Nil && userID != uuid.Nil {
-		// Trigger back-channel SLO and revoke OIDC tokens / platform session
-		err = h.service.PerformSingleLogout(c.Request.Context(), sessionID)
-		if err == nil {
-			_ = h.sessionsService.Revoke(c.Request.Context(), userID, sessionID)
-			sessions.ClearAuthCookies(c, h.cfg)
-			h.audit.Record(c.Request.Context(), audit.Event{
-				ActorUserID: &userID,
-				Action:      audit.ActionOIDCLogout,
-				Status:      audit.StatusSuccess,
-				IPAddress:   c.ClientIP(),
-				UserAgent:   c.GetHeader("User-Agent"),
-				Metadata:    map[string]any{"client_id": clientID},
-			})
+		clientID := claims.Aud
+		if clientID != "" {
+			q.Set("client_id", clientID)
 		}
-	}
-
-	// Validate post_logout_redirect_uri strictly against the client identified by id_token_hint
-	redirectURL := h.cfg.FrontendBaseURL
-	if postLogoutRedirectURI != "" && clientID != "" {
-		if h.service.ValidatePostLogoutRedirectURI(c.Request.Context(), clientID, postLogoutRedirectURI) {
-			redirectURL = postLogoutRedirectURI
+		if postLogoutRedirectURI != "" {
+			if clientID == "" || !h.service.ValidatePostLogoutRedirectURI(c.Request.Context(), clientID, postLogoutRedirectURI) {
+				h.redirectFrontendError(c, "invalid_redirect_uri", "post_logout_redirect_uri is not registered for this client")
+				return
+			}
+			q.Set("post_logout_redirect_uri", postLogoutRedirectURI)
 			if state != "" {
-				parsed, err := url.Parse(redirectURL)
-				if err == nil {
-					q := parsed.Query()
-					q.Set("state", state)
-					parsed.RawQuery = q.Encode()
-					redirectURL = parsed.String()
-				}
+				q.Set("state", state)
 			}
 		}
+	} else if postLogoutRedirectURI != "" {
+		h.redirectFrontendError(c, "invalid_request", "id_token_hint is required when post_logout_redirect_uri is provided")
+		return
 	}
 
-	c.Redirect(http.StatusFound, redirectURL)
+	// Never silently log out on GET — always show the /logout confirmation page.
+	logoutURL.RawQuery = q.Encode()
+	c.Redirect(http.StatusFound, logoutURL.String())
+}
+
+// LogoutClient revokes OIDC tokens for a single client while keeping the user's Kael session active.
+func (h *Handler) LogoutClient(c *gin.Context) {
+	userID, _, err := h.resolveSession(c)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
+		return
+	}
+
+	var req struct {
+		ClientID string `json:"client_id" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	if err := h.service.LogoutClientForUser(c.Request.Context(), userID, req.ClientID); err != nil {
+		h.handleOAuthError(c, err)
+		return
+	}
+
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &userID,
+		Action:      audit.ActionOIDCLogout,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"client_id": req.ClientID, "scope": "client_only"},
+	})
+
+	httpx.Respond(c, http.StatusOK, gin.H{"logged_out": true})
 }
 
 // Discovery returns the OpenID Connect discovery document
