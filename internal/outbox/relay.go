@@ -14,8 +14,6 @@ const (
 	defaultPollInterval = 1 * time.Second
 	defaultBatchSize    = 50
 	maxRetryBackoff     = 5 * time.Minute
-	pruneInterval       = 1 * time.Hour
-	publishedRetention  = 7 * 24 * time.Hour
 )
 
 type Relay struct {
@@ -47,9 +45,6 @@ func (r *Relay) Start(ctx context.Context) {
 	pollTicker := time.NewTicker(r.pollInterval)
 	defer pollTicker.Stop()
 
-	pruneTicker := time.NewTicker(pruneInterval)
-	defer pruneTicker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -67,12 +62,6 @@ func (r *Relay) Start(ctx context.Context) {
 				if n < r.batchSize {
 					break
 				}
-			}
-		case <-pruneTicker.C:
-			if deleted, err := r.repo.PrunePublished(ctx, publishedRetention); err != nil {
-				log.Printf("outbox relay prune error: %v", err)
-			} else if deleted > 0 {
-				log.Printf("outbox relay pruned %d published events", deleted)
 			}
 		}
 	}

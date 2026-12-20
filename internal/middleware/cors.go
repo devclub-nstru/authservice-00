@@ -31,13 +31,16 @@ func isClientCORSEndpoint(path string) bool {
 
 // CORS is a middleware function that adds CORS headers to the response
 func CORS(cfg *config.Config, redisClient *redis.Client, db *pgxpool.Pool) gin.HandlerFunc {
+	frontendOrigin := normalizeOrigin(cfg.FrontendBaseURL)
 	return func(c *gin.Context) {
 		origin := c.Request.Header.Get("Origin")
+		normalizedReqOrigin := normalizeOrigin(origin)
+		isFrontendOrigin := frontendOrigin != "" && normalizedReqOrigin != "" && strings.EqualFold(normalizedReqOrigin, frontendOrigin)
 		allowed := false
 
 		if origin == "" {
 			allowed = true
-		} else if origin == cfg.FrontendBaseURL {
+		} else if isFrontendOrigin {
 			allowed = true
 		} else if isClientCORSEndpoint(c.Request.URL.Path) {
 			ctx := c.Request.Context()
@@ -83,7 +86,7 @@ func CORS(cfg *config.Config, redisClient *redis.Client, db *pgxpool.Pool) gin.H
 		c.Writer.Header().Add("Vary", "Origin")
 		if origin != "" && allowed {
 			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
-			if origin == cfg.FrontendBaseURL {
+			if isFrontendOrigin {
 				c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 			}
 		}

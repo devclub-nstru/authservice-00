@@ -80,6 +80,15 @@ func (r *Repository) SetPendingEmail(ctx context.Context, userID uuid.UUID, pend
 	return err
 }
 
+func (r *Repository) SetPendingEmailTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, pendingEmail string) error {
+	query := `
+		UPDATE users
+		SET pending_email = $2, updated_at = $3
+		WHERE id = $1`
+	_, err := tx.Exec(ctx, query, userID, pendingEmail, time.Now())
+	return err
+}
+
 func (r *Repository) ConfirmPendingEmail(ctx context.Context, userID uuid.UUID, newEmail string) error {
 	query := `
 		UPDATE users

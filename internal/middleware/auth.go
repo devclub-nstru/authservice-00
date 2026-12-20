@@ -13,7 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFunc {
+func RequireSession(cfg *config.Config, service *sessions.Service, rl *RateLimiter) gin.HandlerFunc {
 	allowedOrigin := normalizeOrigin(cfg.FrontendBaseURL)
 	return func(c *gin.Context) {
 		if !validateCSRFOrigin(c.Request, allowedOrigin) {
@@ -35,10 +35,7 @@ func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFu
 			switch {
 			case errors.Is(err, sessions.ErrDeviceMismatch):
 				sessions.ClearAuthCookies(c, cfg)
-				if d := AllowKey("rl:session:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 30, 5*time.Minute); !d.Allowed {
-					WriteRateLimitHeaders(c, d)
-					httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please slow down", nil)
-					c.Abort()
+				if AbortIfDenied(c, rl.Allow(c.Request.Context(), "rl:session:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 30, 5*time.Minute), "too many failed attempts, please slow down") {
 					return
 				}
 				httpx.RespondError(c, http.StatusUnauthorized, "device_mismatch", "device id mismatch", nil)
@@ -51,10 +48,7 @@ func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFu
 			case errors.Is(err, sessions.ErrEmailNotVerified):
 				httpx.RespondError(c, http.StatusForbidden, "email_not_verified", "email verification required", nil)
 			default:
-				if d := AllowKey("rl:session:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 30, 5*time.Minute); !d.Allowed {
-					WriteRateLimitHeaders(c, d)
-					httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please slow down", nil)
-					c.Abort()
+				if AbortIfDenied(c, rl.Allow(c.Request.Context(), "rl:session:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 30, 5*time.Minute), "too many failed attempts, please slow down") {
 					return
 				}
 				httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "invalid session", nil)

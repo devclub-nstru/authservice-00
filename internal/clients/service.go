@@ -116,13 +116,23 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 	return created, clientSecret, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains, nil
 }
 
-func (s *Service) Get(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) (*Client, []string, []string, []string, []string, error) {
+// AuthorizeManagement is the single source of truth for whether actorUserID
+// is permitted to view or modify client id.
+func (s *Service) AuthorizeManagement(ctx context.Context, id uuid.UUID, actorUserID uuid.UUID) (*Client, error) {
 	client, err := s.repo.FindByID(ctx, id)
 	if err != nil {
-		return nil, nil, nil, nil, nil, ErrClientNotFound
+		return nil, ErrClientNotFound
 	}
-	if client.OwnerID != ownerID {
-		return nil, nil, nil, nil, nil, ErrNotOwner
+	if client.OwnerID != actorUserID {
+		return nil, ErrNotOwner
+	}
+	return client, nil
+}
+
+func (s *Service) Get(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) (*Client, []string, []string, []string, []string, error) {
+	client, err := s.AuthorizeManagement(ctx, id, ownerID)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
 	}
 	uris, err := s.repo.ListRedirectURIs(ctx, client.ID)
 	if err != nil {
@@ -148,12 +158,8 @@ func (s *Service) List(ctx context.Context, ownerID uuid.UUID) ([]Client, error)
 }
 
 func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, req UpdateClientRequest) error {
-	client, err := s.repo.FindByID(ctx, id)
-	if err != nil {
-		return ErrClientNotFound
-	}
-	if client.OwnerID != ownerID {
-		return ErrNotOwner
+	if _, err := s.AuthorizeManagement(ctx, id, ownerID); err != nil {
+		return err
 	}
 
 	if req.RedirectURIs != nil {
@@ -200,7 +206,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, r
 		}
 	}
 
-	err = s.repo.Update(ctx, id, req.Name, req.AvatarURL, accessModePtr, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains, req.BackChannelLogoutURI)
+	err := s.repo.Update(ctx, id, req.Name, req.AvatarURL, accessModePtr, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains, req.BackChannelLogoutURI)
 	if err == nil {
 		// Invalidate CORS cache
 		s.redisClient.Del(ctx, "cors:allowed_origins")
@@ -209,12 +215,8 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, r
 }
 
 func (s *Service) RotateSecret(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) (string, error) {
-	client, err := s.repo.FindByID(ctx, id)
-	if err != nil {
-		return "", ErrClientNotFound
-	}
-	if client.OwnerID != ownerID {
-		return "", ErrNotOwner
+	if _, err := s.AuthorizeManagement(ctx, id, ownerID); err != nil {
+		return "", err
 	}
 
 	rawSecret, err := security.GenerateToken(48)
@@ -231,14 +233,10 @@ func (s *Service) RotateSecret(ctx context.Context, id uuid.UUID, ownerID uuid.U
 }
 
 func (s *Service) Delete(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) error {
-	client, err := s.repo.FindByID(ctx, id)
-	if err != nil {
-		return ErrClientNotFound
+	if _, err := s.AuthorizeManagement(ctx, id, ownerID); err != nil {
+		return err
 	}
-	if client.OwnerID != ownerID {
-		return ErrNotOwner
-	}
-	err = s.repo.Delete(ctx, id)
+	err := s.repo.Delete(ctx, id)
 	if err == nil {
 		// Invalidate CORS cache
 		s.redisClient.Del(ctx, "cors:allowed_origins")
@@ -247,12 +245,8 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) e
 }
 
 func (s *Service) AddMember(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, email string, role string) (*AddMemberResponse, error) {
-	client, err := s.repo.FindByID(ctx, clientPK)
-	if err != nil {
-		return nil, ErrClientNotFound
-	}
-	if client.OwnerID != ownerID {
-		return nil, ErrNotOwner
+	if _, err := s.AuthorizeManagement(ctx, clientPK, ownerID); err != nil {
+		return nil, err
 	}
 
 	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
@@ -298,23 +292,15 @@ func (s *Service) AddMember(ctx context.Context, clientPK uuid.UUID, ownerID uui
 }
 
 func (s *Service) ListInvites(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID) ([]PendingInvite, error) {
-	client, err := s.repo.FindByID(ctx, clientPK)
-	if err != nil {
-		return nil, ErrClientNotFound
-	}
-	if client.OwnerID != ownerID {
-		return nil, ErrNotOwner
+	if _, err := s.AuthorizeManagement(ctx, clientPK, ownerID); err != nil {
+		return nil, err
 	}
 	return s.repo.ListAllowedEmails(ctx, clientPK)
 }
 
 func (s *Service) RemoveInvite(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, inviteID uuid.UUID) error {
-	client, err := s.repo.FindByID(ctx, clientPK)
-	if err != nil {
-		return ErrClientNotFound
-	}
-	if client.OwnerID != ownerID {
-		return ErrNotOwner
+	if _, err := s.AuthorizeManagement(ctx, clientPK, ownerID); err != nil {
+		return err
 	}
 	removed, err := s.repo.RemoveAllowedEmail(ctx, clientPK, inviteID)
 	if err != nil {
@@ -327,12 +313,8 @@ func (s *Service) RemoveInvite(ctx context.Context, clientPK uuid.UUID, ownerID 
 }
 
 func (s *Service) RemoveMember(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, userID uuid.UUID) error {
-	client, err := s.repo.FindByID(ctx, clientPK)
-	if err != nil {
-		return ErrClientNotFound
-	}
-	if client.OwnerID != ownerID {
-		return ErrNotOwner
+	if _, err := s.AuthorizeManagement(ctx, clientPK, ownerID); err != nil {
+		return err
 	}
 	if err := s.repo.RemoveMember(ctx, clientPK, userID); err != nil {
 		return err
@@ -345,12 +327,8 @@ func (s *Service) RemoveMember(ctx context.Context, clientPK uuid.UUID, ownerID 
 }
 
 func (s *Service) ListMembers(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID) ([]MemberProfile, error) {
-	client, err := s.repo.FindByID(ctx, clientPK)
-	if err != nil {
-		return nil, ErrClientNotFound
-	}
-	if client.OwnerID != ownerID {
-		return nil, ErrNotOwner
+	if _, err := s.AuthorizeManagement(ctx, clientPK, ownerID); err != nil {
+		return nil, err
 	}
 	return s.repo.ListMembers(ctx, clientPK)
 }

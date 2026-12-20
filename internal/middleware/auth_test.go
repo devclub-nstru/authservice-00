@@ -34,7 +34,7 @@ func TestRequireSessionMissingCookies(t *testing.T) {
 	svc := sessions.NewService(nil, cfg, nil)
 
 	r := gin.New()
-	r.GET("/protected", RequireSession(cfg, svc), func(c *gin.Context) {
+	r.GET("/protected", RequireSession(cfg, svc, NewRateLimiter(nil)), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
 
@@ -67,7 +67,7 @@ func TestRequireSessionDeviceMismatchClearsAuthCookiesOnly(t *testing.T) {
 	}
 
 	r := gin.New()
-	r.GET("/protected", RequireSession(cfg, svc), func(c *gin.Context) {
+	r.GET("/protected", RequireSession(cfg, svc, NewRateLimiter(nil)), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
 
@@ -135,7 +135,7 @@ func TestRequireSessionExpiredAccessTokenDoesNotClearRefreshCookie(t *testing.T)
 	}
 
 	r := gin.New()
-	r.GET("/protected", RequireSession(cfg, svc), func(c *gin.Context) {
+	r.GET("/protected", RequireSession(cfg, svc, NewRateLimiter(nil)), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
 

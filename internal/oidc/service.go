@@ -1120,15 +1120,7 @@ func (s *Service) ValidatePostLogoutRedirectURI(ctx context.Context, clientID st
 		return false
 	}
 
-	query := `
-		SELECT EXISTS(
-			SELECT 1
-			FROM client_post_logout_redirect_uris r
-			JOIN clients c ON c.id = r.client_id
-			WHERE c.client_id = $1 AND r.uri = $2
-		)`
-	var exists bool
-	err := s.repo.db.QueryRow(ctx, query, clientID, uri).Scan(&exists)
+	exists, err := s.clientRepo.HasPostLogoutRedirectURI(ctx, clientID, uri)
 	if err != nil {
 		return false
 	}

@@ -70,14 +70,24 @@ func main() {
 	oidcRepo := oidc.NewRepository(pool)
 	rbacRepo := rbac.NewRepository(pool)
 	auditRepo := audit.NewRepository(pool)
-	auditService := audit.NewService(auditRepo, func(ctx context.Context, clientPK uuid.UUID) (uuid.UUID, error) {
-		cl, err := clientsRepo.FindByID(ctx, clientPK)
-		if err != nil {
-			return uuid.Nil, err
+
+	clientsService := clients.NewService(clientsRepo, usersRepo, redisClient, oidcRepo)
+	authorizeClientManager := func(ctx context.Context, clientPK uuid.UUID, actorUserID uuid.UUID) error {
+		_, err := clientsService.AuthorizeManagement(ctx, clientPK, actorUserID)
+		return err
+	}
+
+	auditService := audit.NewService(auditRepo, func(ctx context.Context, clientPK uuid.UUID, actorUserID uuid.UUID) error {
+		if _, err := clientsService.AuthorizeManagement(ctx, clientPK, actorUserID); err != nil {
+			if errors.Is(err, clients.ErrNotOwner) {
+				return audit.ErrNotOwner
+			}
+			return audit.ErrClientNotFound
 		}
-		return cl.OwnerID, nil
+		return nil
 	})
 	auditHandler := audit.NewHandler(auditService)
+	clientsHandler := clients.NewHandler(clientsService, auditService)
 
 	mfaService, err := mfa.NewService(mfaRepo, usersRepo, cfg, redisClient, asynqClient)
 	if err != nil {
@@ -90,23 +100,21 @@ func main() {
 	authService := auth.NewService(auth.Deps{
 		Config:            cfg,
 		Users:             usersRepo,
-		Signup:            auth.NewPostgresSignupStore(pool, usersRepo, tokensRepo, outboxRepo),
+		TxStore:           auth.NewPostgresAuthTxStore(pool, usersRepo, tokensRepo, outboxRepo),
 		Sessions:          sessionsService,
 		MFA:               mfaService,
 		Tokens:            tokensRepo,
-		Email:             auth.NewAsynqEmailEnqueuer(asynqClient),
 		OAuthLister:       oauthService,
 		ClientConnections: clientsRepo,
 		OIDCTokens:        oidcRepo,
 		UserSync:          rbacService,
 	})
-	clientsService := clients.NewService(clientsRepo, usersRepo, redisClient, oidcRepo)
-	clientsHandler := clients.NewHandler(clientsService, auditService)
 	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo, asynqClient)
 	if err != nil {
 		log.Fatal("Unable to initialize OIDC service:", err)
 	}
-	oidcHandler := oidc.NewHandler(oidcService, cfg, sessionsService, auditService)
+	rateLimiter := middleware.NewRateLimiter(redisClient)
+	oidcHandler := oidc.NewHandler(oidcService, cfg, sessionsService, auditService, rateLimiter)
 
 	authHandler := auth.NewHandler(authService, cfg, auditService)
 	oauthHandler := oauth.NewHandler(oauthService, authService, cfg, auditService)
@@ -117,30 +125,29 @@ func main() {
 	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		log.Fatal("Failed to configure trusted proxies:", err)
 	}
-	middleware.SetRateLimitRedis(redisClient)
 	r.Use(middleware.SecurityHeaders())
 	r.Use(middleware.CORS(cfg, redisClient, pool))
 	health.RegisterRoutes(r, pool)
-	auth.RegisterRoutes(r, authHandler, cfg, sessionsService)
-	oauth.RegisterRoutes(r, oauthHandler, cfg, sessionsService)
-	sessions.RegisterRoutes(r, sessionsHandler, middleware.RequireSession(cfg, sessionsService),
-		middleware.RateLimit("rl:sessions:user", cfg.SessionRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:sessions:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+	auth.RegisterRoutes(r, authHandler, cfg, sessionsService, rateLimiter)
+	oauth.RegisterRoutes(r, oauthHandler, cfg, sessionsService, rateLimiter)
+	sessions.RegisterRoutes(r, sessionsHandler, middleware.RequireSession(cfg, sessionsService, rateLimiter),
+		rateLimiter.RateLimit("rl:sessions:user", cfg.SessionRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
+		rateLimiter.RateLimit("rl:sessions:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
-	mfa.RegisterRoutes(r, mfaHandler, cfg, sessionsService)
-	clients.RegisterRoutes(r, clientsHandler, middleware.RequireSession(cfg, sessionsService),
-		middleware.RateLimit("rl:clients:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:clients:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+	mfa.RegisterRoutes(r, mfaHandler, cfg, sessionsService, rateLimiter)
+	clients.RegisterRoutes(r, clientsHandler, middleware.RequireSession(cfg, sessionsService, rateLimiter),
+		rateLimiter.RateLimit("rl:clients:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
+		rateLimiter.RateLimit("rl:clients:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
-	audit.RegisterRoutes(r, auditHandler, middleware.RequireSession(cfg, sessionsService),
-		middleware.RateLimit("rl:audit:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:audit:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+	audit.RegisterRoutes(r, auditHandler, middleware.RequireSession(cfg, sessionsService, rateLimiter),
+		rateLimiter.RateLimit("rl:audit:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
+		rateLimiter.RateLimit("rl:audit:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
-	oidc.RegisterRoutes(r, oidcHandler, cfg)
-	rbac.RegisterRoutes(r, rbacHandler, clientsRepo, cfg)
-	rbac.RegisterConsoleRoutes(r, rbacHandler, clientsRepo, middleware.RequireSession(cfg, sessionsService),
-		middleware.RateLimit("rl:clients:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:clients:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+	oidc.RegisterRoutes(r, oidcHandler, cfg, rateLimiter)
+	rbac.RegisterRoutes(r, rbacHandler, clientsRepo, cfg, rateLimiter)
+	rbac.RegisterConsoleRoutes(r, rbacHandler, authorizeClientManager, middleware.RequireSession(cfg, sessionsService, rateLimiter),
+		rateLimiter.RateLimit("rl:clients:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
+		rateLimiter.RateLimit("rl:clients:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 
 	srv := &http.Server{

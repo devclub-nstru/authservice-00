@@ -22,14 +22,16 @@ type Handler struct {
 	cfg             *config.Config
 	sessionsService *sessions.Service
 	audit           *audit.Service
+	rl              *middleware.RateLimiter
 }
 
-func NewHandler(service *Service, cfg *config.Config, sessionsService *sessions.Service, auditService *audit.Service) *Handler {
+func NewHandler(service *Service, cfg *config.Config, sessionsService *sessions.Service, auditService *audit.Service, rl *middleware.RateLimiter) *Handler {
 	return &Handler{
 		service:         service,
 		cfg:             cfg,
 		sessionsService: sessionsService,
 		audit:           auditService,
+		rl:              rl,
 	}
 }
 
@@ -269,13 +271,7 @@ func (h *Handler) Token(c *gin.Context) {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
-	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
-		if d.ServiceUnavailable {
-			respondOAuth2Error(c, http.StatusServiceUnavailable, "temporarily_unavailable", "service temporarily unavailable")
-			return
-		}
-		middleware.WriteRateLimitHeaders(c, d)
-		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
+	if middleware.AbortIfDeniedOAuth2(c, h.rl.Allow(c.Request.Context(), "rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute), "client rate limit exceeded") {
 		return
 	}
 
@@ -324,9 +320,7 @@ func (h *Handler) UserInfo(c *gin.Context) {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
-	if d := middleware.AllowKey("rl:oidc_userinfo:user", "user:"+info.Sub, h.cfg.AuthRateLimitPerMinute, time.Minute); !d.Allowed {
-		middleware.WriteRateLimitHeaders(c, d)
-		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+	if middleware.AbortIfDeniedOAuth2(c, h.rl.Allow(c.Request.Context(), "rl:oidc_userinfo:user", "user:"+info.Sub, h.cfg.AuthRateLimitPerMinute, time.Minute), "rate limit exceeded") {
 		return
 	}
 
@@ -359,13 +353,7 @@ func (h *Handler) Revoke(c *gin.Context) {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
-	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
-		if d.ServiceUnavailable {
-			respondOAuth2Error(c, http.StatusServiceUnavailable, "temporarily_unavailable", "service temporarily unavailable")
-			return
-		}
-		middleware.WriteRateLimitHeaders(c, d)
-		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
+	if middleware.AbortIfDeniedOAuth2(c, h.rl.Allow(c.Request.Context(), "rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute), "client rate limit exceeded") {
 		return
 	}
 	if err := h.service.Revoke(c.Request.Context(), client, req.Token); err != nil {
@@ -544,13 +532,7 @@ func (h *Handler) Introspect(c *gin.Context) {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
-	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
-		if d.ServiceUnavailable {
-			respondOAuth2Error(c, http.StatusServiceUnavailable, "temporarily_unavailable", "service temporarily unavailable")
-			return
-		}
-		middleware.WriteRateLimitHeaders(c, d)
-		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
+	if middleware.AbortIfDeniedOAuth2(c, h.rl.Allow(c.Request.Context(), "rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute), "client rate limit exceeded") {
 		return
 	}
 	resp, err := h.service.Introspect(c.Request.Context(), client, req.Token)

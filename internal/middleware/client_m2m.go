@@ -15,7 +15,7 @@ import (
 
 // RequireClientCredentials authenticates a client via X-Client-ID & X-Client-Secret headers
 // or HTTP Basic Auth, and puts the client's UUID (client.ID) into gin.Context with ctxkeys.ClientIDKey.
-func RequireClientCredentials(clientsRepo *clients.Repository) gin.HandlerFunc {
+func RequireClientCredentials(clientsRepo *clients.Repository, rl *RateLimiter) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		clientID := c.GetHeader("X-Client-ID")
 		clientSecret := c.GetHeader("X-Client-Secret")
@@ -30,14 +30,8 @@ func RequireClientCredentials(clientsRepo *clients.Repository) gin.HandlerFunc {
 		}
 
 		recordFail := func() bool {
-			d := AllowKey("rl:m2m:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 20, time.Minute)
-			if !d.Allowed {
-				WriteRateLimitHeaders(c, d)
-				httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many invalid client authentication attempts", nil)
-				c.Abort()
-				return true
-			}
-			return false
+			d := rl.Allow(c.Request.Context(), "rl:m2m:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 20, time.Minute)
+			return AbortIfDenied(c, d, "too many invalid client authentication attempts")
 		}
 
 		if clientID == "" || clientSecret == "" {

@@ -124,8 +124,31 @@ func (c *Consumer) handleDailyCleanup(ctx context.Context, _ *asynq.Task) error 
 		return fmt.Errorf("cleanup sessions: %w", err)
 	}
 
-	log.Printf("[cleanup:daily] pruned email_verifications=%d oidc_tokens=%d sessions=%d",
-		emailVerifyDeleted, tokensDeleted, sessionsDeleted)
+	outboxDeleted, err := c.execDelete(ctx, `
+		DELETE FROM outbox_events
+		WHERE published_at IS NOT NULL
+		  AND published_at < $1`,
+		cutoff,
+	)
+	if err != nil {
+		return fmt.Errorf("cleanup outbox_events: %w", err)
+	}
+
+	var auditDeleted int64
+	if c.cfg.AuditLogRetention > 0 {
+		auditCutoff := now.Add(-c.cfg.AuditLogRetention)
+		auditDeleted, err = c.execDelete(ctx, `
+			DELETE FROM audit_logs
+			WHERE created_at < $1`,
+			auditCutoff,
+		)
+		if err != nil {
+			return fmt.Errorf("cleanup audit_logs: %w", err)
+		}
+	}
+
+	log.Printf("[cleanup:daily] pruned email_verifications=%d oidc_tokens=%d sessions=%d outbox=%d audit_logs=%d",
+		emailVerifyDeleted, tokensDeleted, sessionsDeleted, outboxDeleted, auditDeleted)
 	return nil
 }
 

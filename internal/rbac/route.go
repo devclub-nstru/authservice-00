@@ -1,6 +1,8 @@
 package rbac
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -14,7 +16,10 @@ import (
 	"github.com/google/uuid"
 )
 
-func requireClientOwner(clientsRepo *clients.Repository) gin.HandlerFunc {
+// ClientManagerAuthorizer checks whether actorUserID is permitted to manage clientID.
+type ClientManagerAuthorizer func(ctx context.Context, clientID uuid.UUID, actorUserID uuid.UUID) error
+
+func requireClientManager(authorizer ClientManagerAuthorizer) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userIDStr, exists := c.Get(ctxkeys.UserIDKey)
 		if !exists {
@@ -22,7 +27,7 @@ func requireClientOwner(clientsRepo *clients.Repository) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		ownerID, err := uuid.Parse(userIDStr.(string))
+		actorID, err := uuid.Parse(userIDStr.(string))
 		if err != nil {
 			httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "invalid user ID", nil)
 			c.Abort()
@@ -34,27 +39,25 @@ func requireClientOwner(clientsRepo *clients.Repository) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		client, err := clientsRepo.FindByID(c.Request.Context(), clientID)
-		if err != nil {
-			httpx.RespondError(c, http.StatusNotFound, "client_not_found", "client not found", nil)
+		if err := authorizer(c.Request.Context(), clientID, actorID); err != nil {
+			if errors.Is(err, clients.ErrNotOwner) {
+				httpx.RespondError(c, http.StatusForbidden, "not_owner", "not the client owner", nil)
+			} else {
+				httpx.RespondError(c, http.StatusNotFound, "client_not_found", "client not found", nil)
+			}
 			c.Abort()
 			return
 		}
-		if client.OwnerID != ownerID {
-			httpx.RespondError(c, http.StatusForbidden, "not_owner", "not the client owner", nil)
-			c.Abort()
-			return
-		}
-		c.Set(ctxkeys.ClientIDKey, client.ID.String())
+		c.Set(ctxkeys.ClientIDKey, clientID.String())
 		c.Next()
 	}
 }
 
-func RegisterRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Repository, cfg *config.Config) {
+func RegisterRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Repository, cfg *config.Config, rl *middleware.RateLimiter) {
 	m2m := r.Group("/api/v1/m2m/rbac")
-	m2m.Use(middleware.RequireClientCredentials(clientsRepo))
+	m2m.Use(middleware.RequireClientCredentials(clientsRepo, rl))
 	m2m.Use(
-		middleware.RateLimit("rl:rbac:client", cfg.RBACRateLimitPerMinute, time.Minute, middleware.ExtractClientID()),
+		rl.RateLimit("rl:rbac:client", cfg.RBACRateLimitPerMinute, time.Minute, middleware.ExtractClientID()),
 	)
 	{
 		// Permissions CRUD
@@ -79,9 +82,9 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Reposi
 }
 
 // RegisterConsoleRoutes exposes owner-authenticated RBAC endpoints for the Console UI.
-func RegisterConsoleRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Repository, authMiddleware, rlUser, rlIP gin.HandlerFunc) {
+func RegisterConsoleRoutes(r *gin.Engine, handler *Handler, authorizer ClientManagerAuthorizer, authMiddleware, rlUser, rlIP gin.HandlerFunc) {
 	console := r.Group("/clients/:id/rbac")
-	console.Use(authMiddleware, rlUser, rlIP, requireClientOwner(clientsRepo))
+	console.Use(authMiddleware, rlUser, rlIP, requireClientManager(authorizer))
 	{
 		console.POST("/permissions", handler.CreatePermission)
 		console.GET("/permissions", handler.ListPermissions)

@@ -12,7 +12,6 @@ import (
 	"kael/internal/config"
 	"kael/internal/email"
 	"kael/internal/mfa"
-	"kael/internal/ques"
 	"kael/internal/security"
 	"kael/internal/sessions"
 	"kael/internal/users"
@@ -49,8 +48,11 @@ type UserStore interface {
 	UpdateLastLogin(ctx context.Context, userID uuid.UUID) error
 }
 
-type SignupStore interface {
+type AuthTxStore interface {
 	CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyHash string, verifyExpires time.Time, emailPayload email.TaskPayload) (*users.User, error)
+	CreatePasswordResetWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
+	StageEmailChangeWithEmail(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
+	CreateEmailVerificationWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
 }
 
 type SessionManager interface {
@@ -62,15 +64,8 @@ type SessionManager interface {
 }
 
 type TokenStore interface {
-	CreateEmailVerification(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error
-	CreateEmailChangeVerification(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time) error
 	ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, *string, error)
-	CreatePasswordReset(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error
 	ConsumePasswordReset(ctx context.Context, tokenHash string) (uuid.UUID, error)
-}
-
-type EmailEnqueuer interface {
-	Enqueue(ctx context.Context, taskType string, payload email.TaskPayload) error
 }
 
 type MFAService interface {
@@ -83,11 +78,10 @@ type MFAService interface {
 type Deps struct {
 	Config            *config.Config
 	Users             UserStore
-	Signup            SignupStore
+	TxStore           AuthTxStore
 	Sessions          SessionManager
 	MFA               MFAService
 	Tokens            TokenStore
-	Email             EmailEnqueuer
 	OAuthLister       OAuthProviderLister
 	ClientConnections ClientConnectionStore
 	OIDCTokens        OIDCTokenRevoker
@@ -97,11 +91,10 @@ type Deps struct {
 type Service struct {
 	cfg               *config.Config
 	usersRepo         UserStore
-	signupStore       SignupStore
+	txStore           AuthTxStore
 	sessions          SessionManager
 	mfa               MFAService
 	tokensRepo        TokenStore
-	email             EmailEnqueuer
 	oauthLister       OAuthProviderLister
 	clientConnections ClientConnectionStore
 	oidcTokens        OIDCTokenRevoker
@@ -147,11 +140,10 @@ func NewService(deps Deps) *Service {
 	return &Service{
 		cfg:               deps.Config,
 		usersRepo:         deps.Users,
-		signupStore:       deps.Signup,
+		txStore:           deps.TxStore,
 		sessions:          deps.Sessions,
 		mfa:               deps.MFA,
 		tokensRepo:        deps.Tokens,
-		email:             deps.Email,
 		oauthLister:       deps.OAuthLister,
 		clientConnections: deps.ClientConnections,
 		oidcTokens:        deps.OIDCTokens,
@@ -237,7 +229,7 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 		name = &req.Name
 	}
 
-	user, err := s.signupStore.CreateUserWithVerification(ctx, users.CreateUserParams{
+	user, err := s.txStore.CreateUserWithVerification(ctx, users.CreateUserParams{
 		Email:           req.Email,
 		EmailVerified:   false,
 		PasswordHash:    &passwordHash,
@@ -415,12 +407,8 @@ func (s *Service) SendPasswordReset(ctx context.Context, emailAddr string) error
 
 	hash := security.HashToken(resetToken)
 	expiresAt := time.Now().Add(passwordResetTTL)
-	if err := s.tokensRepo.CreatePasswordReset(ctx, user.ID, hash, expiresAt); err != nil {
-		return err
-	}
-
 	resetURL := fmt.Sprintf("%s/reset-password?token=%s", s.cfg.FrontendBaseURL, resetToken)
-	return s.enqueueEmail(ctx, ques.TaskPasswordReset, email.TaskPayload{
+	return s.txStore.CreatePasswordResetWithEmail(ctx, user.ID, hash, expiresAt, email.TaskPayload{
 		To:      user.Email,
 		Subject: "Reset your password",
 		Text:    fmt.Sprintf("Reset your password: %s", resetURL),
@@ -548,22 +536,14 @@ func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr s
 			return ErrUserExists
 		}
 	}
-	if err := s.usersRepo.SetPendingEmail(ctx, userID, emailAddr); err != nil {
-		return err
-	}
-
 	verifyToken, err := security.GenerateToken(32)
 	if err != nil {
 		return err
 	}
 	hash := security.HashToken(verifyToken)
 	expires := time.Now().Add(emailVerificationTTL)
-	if err := s.tokensRepo.CreateEmailChangeVerification(ctx, userID, emailAddr, hash, expires); err != nil {
-		return err
-	}
-
 	verifyURL := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, verifyToken)
-	return s.enqueueEmail(ctx, ques.TaskEmailVerification, email.TaskPayload{
+	return s.txStore.StageEmailChangeWithEmail(ctx, userID, emailAddr, hash, expires, email.TaskPayload{
 		To:      emailAddr,
 		Subject: "Confirm your new email address",
 		Text:    fmt.Sprintf("Confirm your new email address: %s", verifyURL),
@@ -577,21 +557,10 @@ func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User) e
 	}
 	hash := security.HashToken(verifyToken)
 	expires := time.Now().Add(emailVerificationTTL)
-	if err := s.tokensRepo.CreateEmailVerification(ctx, user.ID, hash, expires); err != nil {
-		return err
-	}
-
 	verifyURL := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, verifyToken)
-	return s.enqueueEmail(ctx, ques.TaskEmailVerification, email.TaskPayload{
+	return s.txStore.CreateEmailVerificationWithEmail(ctx, user.ID, hash, expires, email.TaskPayload{
 		To:      user.Email,
 		Subject: "Verify your email",
 		Text:    fmt.Sprintf("Verify your email: %s", verifyURL),
 	})
-}
-
-func (s *Service) enqueueEmail(ctx context.Context, taskType string, payload email.TaskPayload) error {
-	if s.email == nil {
-		return errors.New("email dispatcher not configured")
-	}
-	return s.email.Enqueue(ctx, taskType, payload)
 }

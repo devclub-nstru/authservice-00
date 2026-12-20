@@ -19,9 +19,10 @@ func TestTokenBucketRateLimiter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	r := gin.New()
+	rl := middleware.NewRateLimiter(nil)
 	
 	// Create a rate limiter with a limit of 2 requests per second
-	r.Use(middleware.RateLimit("test_bucket", 2, time.Second, middleware.ExtractIP()))
+	r.Use(rl.RateLimit("test_bucket", 2, time.Second, middleware.ExtractIP()))
 	r.GET("/test", func(c *gin.Context) {
 		c.String(http.StatusOK, "OK")
 	})
@@ -70,8 +71,9 @@ func TestExtractEmailRateLimiter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	r := gin.New()
+	rl := middleware.NewRateLimiter(nil)
 	r.POST("/login", 
-		middleware.RateLimit("login_email", 1, time.Second, middleware.ExtractEmail()),
+		rl.RateLimit("login_email", 1, time.Second, middleware.ExtractEmail()),
 		func(c *gin.Context) {
 			c.String(http.StatusOK, "OK")
 		})
@@ -111,13 +113,14 @@ func TestExtractUserRateLimiter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	r := gin.New()
+	rl := middleware.NewRateLimiter(nil)
 	r.Use(func(c *gin.Context) {
 		if c.GetHeader("X-User-ID") != "" {
 			c.Set(ctxkeys.UserIDKey, c.GetHeader("X-User-ID"))
 		}
 	})
 	r.GET("/me", 
-		middleware.RateLimit("me_user", 1, time.Second, middleware.ExtractUser()),
+		rl.RateLimit("me_user", 1, time.Second, middleware.ExtractUser()),
 		func(c *gin.Context) {
 			c.String(http.StatusOK, "OK")
 		})
@@ -140,8 +143,9 @@ func TestExtractClientIDFormAndQuery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	r := gin.New()
+	rl := middleware.NewRateLimiter(nil)
 	r.POST("/oidc/token",
-		middleware.RateLimit("oidc_token_client", 1, time.Second, middleware.ExtractClientID()),
+		rl.RateLimit("oidc_token_client", 1, time.Second, middleware.ExtractClientID()),
 		func(c *gin.Context) {
 			// Ensure downstream handler can still read the form body
 			if c.PostForm("client_id") == "" {
@@ -191,7 +195,8 @@ func TestIPv6Subnet64Normalization(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.GET("/v6", middleware.RateLimit("test_v6_bucket", 1, time.Minute, middleware.ExtractIP()), func(c *gin.Context) {
+	rl := middleware.NewRateLimiter(nil)
+	r.GET("/v6", rl.RateLimit("test_v6_bucket", 1, time.Minute, middleware.ExtractIP()), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
 
@@ -216,8 +221,9 @@ func TestIPv6Subnet64Normalization(t *testing.T) {
 func TestFailureRateLimitDoesNotPenalizeSuccesses(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
+	rl := middleware.NewRateLimiter(nil)
 	r.POST("/login",
-		middleware.FailureRateLimit("test_login_fail_ip_email", 2, time.Minute, middleware.IsAuthFailure,
+		rl.FailureRateLimit("test_login_fail_ip_email", 2, time.Minute, middleware.IsAuthFailure,
 			middleware.ExtractComposite(middleware.ExtractIP(), middleware.ExtractEmail())),
 		func(c *gin.Context) {
 			if c.GetHeader("X-Valid") == "true" {
@@ -270,5 +276,34 @@ func TestFailureRateLimitDoesNotPenalizeSuccesses(t *testing.T) {
 	r.ServeHTTP(wOtherIP, reqOtherIP)
 	if wOtherIP.Code != http.StatusOK {
 		t.Fatalf("expected 200 from different IP, got %d", wOtherIP.Code)
+	}
+}
+
+func TestAbortIfDeniedServiceUnavailableReturns503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/std", func(c *gin.Context) {
+		if middleware.AbortIfDenied(c, middleware.RateLimitDecision{Allowed: false, ServiceUnavailable: true}, "slow down") {
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	r.GET("/oauth2", func(c *gin.Context) {
+		if middleware.AbortIfDeniedOAuth2(c, middleware.RateLimitDecision{Allowed: false, ServiceUnavailable: true}, "slow down") {
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/std", nil))
+	if w1.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for standard AbortIfDenied, got %d", w1.Code)
+	}
+
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/oauth2", nil))
+	if w2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for OAuth2 AbortIfDeniedOAuth2, got %d", w2.Code)
 	}
 }

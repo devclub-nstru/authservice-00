@@ -295,6 +295,18 @@ func (r *Repository) ListPostLogoutRedirectURIs(ctx context.Context, clientPK uu
 	return uris, rows.Err()
 }
 
+func (r *Repository) HasPostLogoutRedirectURI(ctx context.Context, clientID string, uri string) (bool, error) {
+	var exists bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM client_post_logout_redirect_uris r
+			JOIN clients c ON c.id = r.client_id
+			WHERE c.client_id = $1 AND r.uri = $2
+		)`, clientID, uri).Scan(&exists)
+	return exists, err
+}
+
 func (r *Repository) ListAllowedOrigins(ctx context.Context, clientPK uuid.UUID) ([]string, error) {
 	rows, err := r.db.Query(ctx,
 		`SELECT origin FROM client_allowed_origins WHERE client_id = $1`,

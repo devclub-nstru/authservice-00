@@ -94,14 +94,16 @@ func (f *fakeUserStore) SetPassword(_ context.Context, userID uuid.UUID, hash st
 
 func (f *fakeUserStore) UpdateLastLogin(_ context.Context, _ uuid.UUID) error { return nil }
 
-type fakeSignupStore struct {
+type fakeAuthTxStore struct {
 	users         *fakeUserStore
+	tokens        *fakeTokenStore
 	lastHash      string
 	lastEmailSent email.TaskPayload
+	sentEmails    []email.TaskPayload
 	forceErr      error
 }
 
-func (f *fakeSignupStore) CreateUserWithVerification(_ context.Context, params users.CreateUserParams, verifyHash string, _ time.Time, emailPayload email.TaskPayload) (*users.User, error) {
+func (f *fakeAuthTxStore) CreateUserWithVerification(_ context.Context, params users.CreateUserParams, verifyHash string, _ time.Time, emailPayload email.TaskPayload) (*users.User, error) {
 	if f.forceErr != nil {
 		return nil, f.forceErr
 	}
@@ -116,7 +118,28 @@ func (f *fakeSignupStore) CreateUserWithVerification(_ context.Context, params u
 	f.users.add(u)
 	f.lastHash = verifyHash
 	f.lastEmailSent = emailPayload
+	f.sentEmails = append(f.sentEmails, emailPayload)
 	return u, nil
+}
+
+func (f *fakeAuthTxStore) CreatePasswordResetWithEmail(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time, emailPayload email.TaskPayload) error {
+	f.tokens.resetTokens[tokenHash] = userID
+	f.sentEmails = append(f.sentEmails, emailPayload)
+	return nil
+}
+
+func (f *fakeAuthTxStore) StageEmailChangeWithEmail(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, _ time.Time, emailPayload email.TaskPayload) error {
+	_ = f.users.SetPendingEmail(ctx, userID, targetEmail)
+	te := targetEmail
+	f.tokens.emailTokens[tokenHash] = fakeTokenEntry{userID: userID, targetEmail: &te}
+	f.sentEmails = append(f.sentEmails, emailPayload)
+	return nil
+}
+
+func (f *fakeAuthTxStore) CreateEmailVerificationWithEmail(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time, emailPayload email.TaskPayload) error {
+	f.tokens.emailTokens[tokenHash] = fakeTokenEntry{userID: userID}
+	f.sentEmails = append(f.sentEmails, emailPayload)
+	return nil
 }
 
 type fakeSessionManager struct {
@@ -227,15 +250,6 @@ func (f *fakeTokenStore) ConsumePasswordReset(_ context.Context, tokenHash strin
 	return uid, nil
 }
 
-type fakeEmailEnqueuer struct {
-	sent []email.TaskPayload
-}
-
-func (f *fakeEmailEnqueuer) Enqueue(_ context.Context, _ string, payload email.TaskPayload) error {
-	f.sent = append(f.sent, payload)
-	return nil
-}
-
 type fakeUserSync struct {
 	createdUserID      uuid.UUID
 	createdEmail       string
@@ -258,23 +272,22 @@ func (f *fakeUserSync) OnUserEmailChanged(_ context.Context, userID uuid.UUID, n
 type testHarness struct {
 	svc      *Service
 	users    *fakeUserStore
-	signup   *fakeSignupStore
+	txStore  *fakeAuthTxStore
 	sessions *fakeSessionManager
 	mfa      *fakeMFAService
 	tokens   *fakeTokenStore
-	email    *fakeEmailEnqueuer
 	sync     *fakeUserSync
 }
 
 func newTestHarness() *testHarness {
 	u := newFakeUserStore()
+	toks := newFakeTokenStore()
 	h := &testHarness{
 		users:    u,
-		signup:   &fakeSignupStore{users: u},
+		txStore:  &fakeAuthTxStore{users: u, tokens: toks},
 		sessions: &fakeSessionManager{},
 		mfa:      &fakeMFAService{},
-		tokens:   newFakeTokenStore(),
-		email:    &fakeEmailEnqueuer{},
+		tokens:   toks,
 		sync:     &fakeUserSync{},
 	}
 	h.svc = NewService(Deps{
@@ -283,11 +296,10 @@ func newTestHarness() *testHarness {
 			FrontendBaseURL: "https://app.example.com",
 		},
 		Users:    h.users,
-		Signup:   h.signup,
+		TxStore:  h.txStore,
 		Sessions: h.sessions,
 		MFA:      h.mfa,
 		Tokens:   h.tokens,
-		Email:    h.email,
 		UserSync: h.sync,
 	})
 	return h
@@ -309,8 +321,8 @@ func TestSignupSuccessDuplicateAndWeakPassword(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Signup failed: %v", err)
 	}
-	if h.signup.lastHash == "" || h.signup.lastEmailSent.To != "alice@example.com" {
-		t.Fatalf("expected verification token and email payload to be passed to SignupStore")
+	if h.txStore.lastHash == "" || h.txStore.lastEmailSent.To != "alice@example.com" {
+		t.Fatalf("expected verification token and email payload to be passed to AuthTxStore")
 	}
 	if h.sync.createdUserID != user.ID || h.sync.createdEmail != "alice@example.com" {
 		t.Fatalf("expected OnUserCreated to be called for %s, got %s", user.ID, h.sync.createdUserID)
@@ -463,16 +475,16 @@ func TestUpdateEmailStagesPendingAndVerifyConfirmsWithSync(t *testing.T) {
 	if u.PendingEmail == nil || *u.PendingEmail != "new@example.com" {
 		t.Fatalf("expected pending_email=new@example.com, got %v", u.PendingEmail)
 	}
-	if len(h.email.sent) != 1 || h.email.sent[0].To != "new@example.com" {
-		t.Fatalf("expected confirmation email sent to new@example.com, got %+v", h.email.sent)
+	if len(h.txStore.sentEmails) != 1 || h.txStore.sentEmails[0].To != "new@example.com" {
+		t.Fatalf("expected confirmation email sent to new@example.com, got %+v", h.txStore.sentEmails)
 	}
 
 	// Extract token from the confirmation email URL and verify it
-	idx := strings.Index(h.email.sent[0].Text, "token=")
+	idx := strings.Index(h.txStore.sentEmails[0].Text, "token=")
 	if idx == -1 {
-		t.Fatalf("verification email missing token: %s", h.email.sent[0].Text)
+		t.Fatalf("verification email missing token: %s", h.txStore.sentEmails[0].Text)
 	}
-	rawToken := strings.TrimSpace(h.email.sent[0].Text[idx+len("token="):])
+	rawToken := strings.TrimSpace(h.txStore.sentEmails[0].Text[idx+len("token="):])
 
 	if err := h.svc.VerifyEmail(ctx, rawToken); err != nil {
 		t.Fatalf("VerifyEmail failed: %v", err)

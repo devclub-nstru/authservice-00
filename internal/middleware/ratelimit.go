@@ -23,23 +23,20 @@ import (
 
 const maxInspectBodyBytes = 1 << 20 // 1 MiB cap for rate-limit key extraction
 
-var (
-	rlRedisMu     sync.RWMutex
-	rlRedisClient *redis.Client
-)
-
-// SetRateLimitRedis configures a shared Redis client for distributed rate limiting.
-// When unset (e.g., in unit tests), RateLimit falls back to an in-memory token bucket.
-func SetRateLimitRedis(client *redis.Client) {
-	rlRedisMu.Lock()
-	rlRedisClient = client
-	rlRedisMu.Unlock()
+// RateLimiter enforces distributed Redis-backed token buckets (failing closed
+// when Redis is configured and unreachable), or an isolated per-instance
+// in-memory store when Redis is nil (e.g. unit tests).
+type RateLimiter struct {
+	redis    *redis.Client
+	storesMu sync.Mutex
+	stores   map[string]*limiterStore
 }
 
-func getRateLimitRedis() *redis.Client {
-	rlRedisMu.RLock()
-	defer rlRedisMu.RUnlock()
-	return rlRedisClient
+func NewRateLimiter(redisClient *redis.Client) *RateLimiter {
+	return &RateLimiter{
+		redis:  redisClient,
+		stores: make(map[string]*limiterStore),
+	}
 }
 
 // RateLimitDecision holds the result of a token bucket check or consumption.
@@ -212,31 +209,26 @@ func (s *limiterStore) evict(idleTimeout time.Duration) {
 	}
 }
 
-var (
-	storesMu sync.Mutex
-	stores   = make(map[string]*limiterStore)
-)
-
-func getStore(name string, capacity, rate float64) *limiterStore {
-	storesMu.Lock()
-	defer storesMu.Unlock()
-	if s, ok := stores[name]; ok {
+func (rl *RateLimiter) getStore(name string, capacity, rate float64) *limiterStore {
+	rl.storesMu.Lock()
+	defer rl.storesMu.Unlock()
+	if s, ok := rl.stores[name]; ok {
 		return s
 	}
 	s := newLimiterStore(capacity, rate)
-	stores[name] = s
+	rl.stores[name] = s
 	return s
 }
 
-func evalBucket(ctx context.Context, name string, key string, limit int, window time.Duration, consume bool) RateLimitDecision {
-	if limit <= 0 || window <= 0 {
+func (rl *RateLimiter) evalBucket(ctx context.Context, name string, key string, limit int, window time.Duration, consume bool) RateLimitDecision {
+	if rl == nil || limit <= 0 || window <= 0 {
 		return RateLimitDecision{Allowed: true}
 	}
 
 	capacity := float64(limit)
 	rate := float64(limit) / window.Seconds()
 
-	if rc := getRateLimitRedis(); rc != nil {
+	if rl.redis != nil {
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -250,7 +242,7 @@ func evalBucket(ctx context.Context, name string, key string, limit int, window 
 		}
 		res, err := redisTokenBucketScript.Run(
 			ctx,
-			rc,
+			rl.redis,
 			[]string{name + ":" + key},
 			capacity,
 			rate,
@@ -271,19 +263,64 @@ func evalBucket(ctx context.Context, name string, key string, limit int, window 
 	}
 
 	// In-memory store is only used when Redis is not configured (e.g. unit tests).
-	store := getStore(name, capacity, rate)
+	store := rl.getStore(name, capacity, rate)
 	return store.eval(key, consume)
 }
 
-// AllowKey consumes 1 token from a named bucket for the given key and returns the decision.
-// Useful for post-authentication rate limiting inside handlers (e.g. after verifying client_secret).
-func AllowKey(name string, key string, limit int, window time.Duration) RateLimitDecision {
-	return evalBucket(context.Background(), name, key, limit, window, true)
+// Allow consumes 1 token from a named bucket for the given key and returns the decision.
+func (rl *RateLimiter) Allow(ctx context.Context, name string, key string, limit int, window time.Duration) RateLimitDecision {
+	return rl.evalBucket(ctx, name, key, limit, window, true)
 }
 
-// PeekKey checks whether a named bucket for the given key currently has >= 1 token without consuming.
-func PeekKey(name string, key string, limit int, window time.Duration) RateLimitDecision {
-	return evalBucket(context.Background(), name, key, limit, window, false)
+// Peek checks whether a named bucket for the given key currently has >= 1 token without consuming.
+func (rl *RateLimiter) Peek(ctx context.Context, name string, key string, limit int, window time.Duration) RateLimitDecision {
+	return rl.evalBucket(ctx, name, key, limit, window, false)
+}
+
+// AbortIfDenied writes a consistent 503 (Redis unavailable) or 429 (rate limited)
+// response and aborts the Gin context when the decision is not allowed.
+func AbortIfDenied(c *gin.Context, d RateLimitDecision, rateLimitMsg string) bool {
+	if d.ServiceUnavailable {
+		httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "service temporarily unavailable", nil)
+		c.Abort()
+		return true
+	}
+	if !d.Allowed {
+		WriteRateLimitHeaders(c, d)
+		if rateLimitMsg == "" {
+			rateLimitMsg = "too many requests, please slow down"
+		}
+		httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", rateLimitMsg, nil)
+		c.Abort()
+		return true
+	}
+	return false
+}
+
+// AbortIfDeniedOAuth2 writes a consistent OAuth2/OIDC JSON error (503 temporarily_unavailable
+// or 429 rate_limited) and aborts the Gin context when the decision is not allowed.
+func AbortIfDeniedOAuth2(c *gin.Context, d RateLimitDecision, rateLimitDesc string) bool {
+	if d.ServiceUnavailable {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":             "temporarily_unavailable",
+			"error_description": "service temporarily unavailable",
+		})
+		c.Abort()
+		return true
+	}
+	if !d.Allowed {
+		WriteRateLimitHeaders(c, d)
+		if rateLimitDesc == "" {
+			rateLimitDesc = "rate limit exceeded"
+		}
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":             "rate_limited",
+			"error_description": rateLimitDesc,
+		})
+		c.Abort()
+		return true
+	}
+	return false
 }
 
 // WriteRateLimitHeaders writes standard rate-limit headers to the HTTP response.
@@ -431,7 +468,7 @@ func ExtractComposite(extractors ...KeyExtractor) KeyExtractor {
 
 // RateLimit returns a Gin middleware that enforces a token bucket rate limit.
 // The first extractor to return a key is used. If none return a key, it falls back to normalized IP.
-func RateLimit(name string, limit int, window time.Duration, extractors ...KeyExtractor) gin.HandlerFunc {
+func (rl *RateLimiter) RateLimit(name string, limit int, window time.Duration, extractors ...KeyExtractor) gin.HandlerFunc {
 	if limit <= 0 || window <= 0 {
 		return func(c *gin.Context) { c.Next() }
 	}
@@ -452,19 +489,11 @@ func RateLimit(name string, limit int, window time.Duration, extractors ...KeyEx
 			key = "ip:" + NormalizeIP(c.ClientIP())
 		}
 
-		decision := evalBucket(c.Request.Context(), name, key, limit, window, true)
-		if decision.ServiceUnavailable {
-			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "service temporarily unavailable", nil)
-			c.Abort()
+		decision := rl.Allow(c.Request.Context(), name, key, limit, window)
+		if AbortIfDenied(c, decision, "too many requests, please slow down") {
 			return
 		}
 		WriteRateLimitHeaders(c, decision)
-
-		if !decision.Allowed {
-			httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many requests, please slow down", nil)
-			c.Abort()
-			return
-		}
 		c.Next()
 	}
 }
@@ -472,7 +501,7 @@ func RateLimit(name string, limit int, window time.Duration, extractors ...KeyEx
 // RateLimitIfKey works like RateLimit but skips limiting if none of the extractors match,
 // instead of falling back to IP. Use this for secondary actor/composite buckets when a
 // dedicated IP flood backstop is already applied.
-func RateLimitIfKey(name string, limit int, window time.Duration, extractors ...KeyExtractor) gin.HandlerFunc {
+func (rl *RateLimiter) RateLimitIfKey(name string, limit int, window time.Duration, extractors ...KeyExtractor) gin.HandlerFunc {
 	if limit <= 0 || window <= 0 {
 		return func(c *gin.Context) { c.Next() }
 	}
@@ -492,19 +521,11 @@ func RateLimitIfKey(name string, limit int, window time.Duration, extractors ...
 			return
 		}
 
-		decision := evalBucket(c.Request.Context(), name, key, limit, window, true)
-		if decision.ServiceUnavailable {
-			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "service temporarily unavailable", nil)
-			c.Abort()
+		decision := rl.Allow(c.Request.Context(), name, key, limit, window)
+		if AbortIfDenied(c, decision, "too many requests, please slow down") {
 			return
 		}
 		WriteRateLimitHeaders(c, decision)
-
-		if !decision.Allowed {
-			httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many requests, please slow down", nil)
-			c.Abort()
-			return
-		}
 		c.Next()
 	}
 }
@@ -515,7 +536,7 @@ func RateLimitIfKey(name string, limit int, window time.Duration, extractors ...
 //
 // Successful requests never burn the failure quota, making this NAT-safe while still blocking
 // credential stuffing and brute-force attacks.
-func FailureRateLimit(name string, limit int, window time.Duration, isFailure func(*gin.Context) bool, extractors ...KeyExtractor) gin.HandlerFunc {
+func (rl *RateLimiter) FailureRateLimit(name string, limit int, window time.Duration, isFailure func(*gin.Context) bool, extractors ...KeyExtractor) gin.HandlerFunc {
 	if limit <= 0 || window <= 0 {
 		return func(c *gin.Context) { c.Next() }
 	}
@@ -535,23 +556,15 @@ func FailureRateLimit(name string, limit int, window time.Duration, isFailure fu
 			return
 		}
 
-		peek := evalBucket(c.Request.Context(), name, key, limit, window, false)
-		if peek.ServiceUnavailable {
-			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "service temporarily unavailable", nil)
-			c.Abort()
-			return
-		}
-		if !peek.Allowed {
-			WriteRateLimitHeaders(c, peek)
-			httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please try again later", nil)
-			c.Abort()
+		peek := rl.Peek(c.Request.Context(), name, key, limit, window)
+		if AbortIfDenied(c, peek, "too many failed attempts, please try again later") {
 			return
 		}
 
 		c.Next()
 
 		if isFailure != nil && isFailure(c) {
-			decision := evalBucket(c.Request.Context(), name, key, limit, window, true)
+			decision := rl.Allow(c.Request.Context(), name, key, limit, window)
 			if !decision.ServiceUnavailable {
 				WriteRateLimitHeaders(c, decision)
 			}

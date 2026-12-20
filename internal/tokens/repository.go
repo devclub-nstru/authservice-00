@@ -45,6 +45,14 @@ func (r *Repository) CreateEmailChangeVerification(ctx context.Context, userID u
 	return err
 }
 
+func (r *Repository) CreateEmailChangeVerificationTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time) error {
+	query := `
+		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, target_email)
+		VALUES ($1, $2, $3, $4)`
+	_, err := tx.Exec(ctx, query, userID, tokenHash, expiresAt, targetEmail)
+	return err
+}
+
 func (r *Repository) ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, *string, error) {
 	query := `
 		SELECT id, user_id, target_email, expires_at, used_at
@@ -96,6 +104,14 @@ func (r *Repository) CreatePasswordReset(ctx context.Context, userID uuid.UUID, 
 		INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
 		VALUES ($1, $2, $3)`
 	_, err := r.db.Exec(ctx, query, userID, tokenHash, expiresAt)
+	return err
+}
+
+func (r *Repository) CreatePasswordResetTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+	query := `
+		INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+		VALUES ($1, $2, $3)`
+	_, err := tx.Exec(ctx, query, userID, tokenHash, expiresAt)
 	return err
 }
 

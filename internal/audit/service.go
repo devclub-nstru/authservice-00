@@ -13,17 +13,19 @@ var (
 	ErrNotOwner       = errors.New("not the client owner")
 )
 
-type ClientOwnerLookup func(ctx context.Context, clientPK uuid.UUID) (uuid.UUID, error)
+// ClientAuthorizer verifies whether actorUserID is authorized to view/manage clientPK.
+// Implementations should return ErrClientNotFound or ErrNotOwner on denial.
+type ClientAuthorizer func(ctx context.Context, clientPK uuid.UUID, actorUserID uuid.UUID) error
 
 type Service struct {
-	repo        *Repository
-	ownerLookup ClientOwnerLookup
+	repo       *Repository
+	authorizer ClientAuthorizer
 }
 
-func NewService(repo *Repository, ownerLookup ClientOwnerLookup) *Service {
+func NewService(repo *Repository, authorizer ClientAuthorizer) *Service {
 	return &Service{
-		repo:        repo,
-		ownerLookup: ownerLookup,
+		repo:       repo,
+		authorizer: authorizer,
 	}
 }
 
@@ -44,15 +46,11 @@ func (s *Service) ListMyLogs(ctx context.Context, userID uuid.UUID, limit int, o
 }
 
 func (s *Service) ListClientLogs(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, limit int, offset int) ([]AuditLog, error) {
-	if s.ownerLookup == nil {
+	if s.authorizer == nil {
 		return nil, ErrClientNotFound
 	}
-	actualOwnerID, err := s.ownerLookup(ctx, clientPK)
-	if err != nil {
-		return nil, ErrClientNotFound
-	}
-	if actualOwnerID != ownerID {
-		return nil, ErrNotOwner
+	if err := s.authorizer(ctx, clientPK, ownerID); err != nil {
+		return nil, err
 	}
 	limit, offset = clampPagination(limit, offset)
 	return s.repo.ListByClient(ctx, clientPK, limit, offset)

@@ -9,12 +9,12 @@ import (
 	"time"
 )
 
-func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, sessionsService *sessions.Service) {
+func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, sessionsService *sessions.Service, rl *middleware.RateLimiter) {
 	group := r.Group("/mfa")
-	group.Use(middleware.RequireSession(cfg, sessionsService))
+	group.Use(middleware.RequireSession(cfg, sessionsService, rl))
 	group.Use(
-		middleware.RateLimit("rl:mfa:user", cfg.MfaRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:mfa:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+		rl.RateLimit("rl:mfa:user", cfg.MfaRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
+		rl.RateLimit("rl:mfa:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 	group.POST("/totp/enable", handler.EnableTOTP)
 	group.POST("/totp/verify", handler.VerifyTOTP)

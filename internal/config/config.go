@@ -82,6 +82,7 @@ type Config struct {
 	CleanupDailyCron       string
 	CleanupFastRetention   time.Duration
 	CleanupDailyRetention  time.Duration
+	AuditLogRetention      time.Duration
 
 	OIDCPrivateKeyPath   string
 	OIDCPreviousKeyPaths []string
@@ -170,6 +171,7 @@ func Load() (*Config, error) {
 		CleanupDailyCron:       getString("CLEANUP_DAILY_CRON", "0 3 * * *"),
 		CleanupFastRetention:   getDuration("CLEANUP_FAST_RETENTION", time.Hour),
 		CleanupDailyRetention:  getDuration("CLEANUP_DAILY_RETENTION", 7*24*time.Hour),
+		AuditLogRetention:      getDuration("AUDIT_LOG_RETENTION", 90*24*time.Hour),
 
 		OIDCPrivateKeyPath:   getString("OIDC_PRIVATE_KEY_PATH", ""),
 		OIDCPreviousKeyPaths: getStringSlice("OIDC_PREVIOUS_KEY_PATHS"),
