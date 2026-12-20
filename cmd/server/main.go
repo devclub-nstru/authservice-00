@@ -90,7 +90,7 @@ func main() {
 	rbacHandler := rbac.NewHandler(rbacService)
 
 	authHandler := auth.NewHandler(authService, cfg, auditService)
-	oauthHandler := oauth.NewHandler(oauthService, authService, cfg)
+	oauthHandler := oauth.NewHandler(oauthService, authService, cfg, auditService)
 	sessionsHandler := sessions.NewHandler(sessionsService)
 	mfaHandler, err := mfa.NewHandler(mfaRepo, usersRepo, cfg, asynqClient, auditService)
 	if err != nil {

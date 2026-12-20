@@ -118,7 +118,7 @@ func Load() (*Config, error) {
 		SessionCookieSameSite:  getString("SESSION_COOKIE_SAMESITE", "Lax"),
 		SessionTTL:             getDuration("SESSION_TTL", 24*time.Hour),
 		SessionRefreshTTL:      getDuration("SESSION_REFRESH_TTL", 24*time.Hour),
-		SessionIdleTTL:         getDuration("SESSION_IDLE_TTL", 30*time.Minute),
+		SessionIdleTTL:         getDuration("SESSION_IDLE_TTL", 24*time.Hour),
 		DeviceCookieName:       getString("DEVICE_COOKIE_NAME", "kael_device_id"),
 		DeviceCookieTTL:        getDuration("DEVICE_COOKIE_TTL", 365*24*time.Hour),
 		AccessTokenCookieName:  getString("ACCESS_TOKEN_COOKIE_NAME", "kael_access_token"),

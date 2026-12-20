@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 
+	"kael/internal/audit"
 	"kael/internal/auth"
 	"kael/internal/config"
 	"kael/internal/ctxkeys"
@@ -16,13 +17,14 @@ import (
 )
 
 type Handler struct {
-	svc  *Service
-	auth *auth.Service
-	cfg  *config.Config
+	svc   *Service
+	auth  *auth.Service
+	cfg   *config.Config
+	audit *audit.Service
 }
 
-func NewHandler(svc *Service, authService *auth.Service, cfg *config.Config) *Handler {
-	return &Handler{svc: svc, auth: authService, cfg: cfg}
+func NewHandler(svc *Service, authService *auth.Service, cfg *config.Config, auditService *audit.Service) *Handler {
+	return &Handler{svc: svc, auth: authService, cfg: cfg, audit: auditService}
 }
 
 // StartGoogle starts Google OAuth flow
@@ -141,10 +143,26 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 
 	result, err := h.svc.HandleCallback(c.Request.Context(), provider, code, state)
 	if err != nil {
+		h.audit.Record(c.Request.Context(), audit.Event{
+			Action:    audit.ActionLoginFailed,
+			Status:    audit.StatusFailure,
+			IPAddress: c.ClientIP(),
+			UserAgent: c.GetHeader("User-Agent"),
+			Metadata:  map[string]any{"provider": provider, "reason": err.Error()},
+		})
 		h.renderCallback(c, redirect, "oauth_failed", err.Error(), nil)
 		return
 	}
 	if result.Mode == ModeLink {
+		uid := result.User.ID
+		h.audit.Record(c.Request.Context(), audit.Event{
+			ActorUserID: &uid,
+			Action:      "oauth.linked",
+			Status:      audit.StatusSuccess,
+			IPAddress:   c.ClientIP(),
+			UserAgent:   c.GetHeader("User-Agent"),
+			Metadata:    map[string]any{"provider": provider},
+		})
 		payload := gin.H{
 			"linked":   true,
 			"provider": provider,
@@ -159,6 +177,15 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 
 	loginResult, err := h.auth.CompleteLogin(c.Request.Context(), result.User, result.DeviceID, result.IPAddress, result.UserAgent)
 	if err != nil {
+		uid := result.User.ID
+		h.audit.Record(c.Request.Context(), audit.Event{
+			ActorUserID: &uid,
+			Action:      audit.ActionLoginFailed,
+			Status:      audit.StatusFailure,
+			IPAddress:   c.ClientIP(),
+			UserAgent:   c.GetHeader("User-Agent"),
+			Metadata:    map[string]any{"provider": provider, "reason": err.Error()},
+		})
 		h.renderCallback(c, redirect, "login_failed", err.Error(), nil)
 		return
 	}
@@ -168,6 +195,16 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 	} else if loginResult.DeviceID != "" {
 		auth.SetDeviceCookie(c, h.cfg, loginResult.DeviceID)
 	}
+
+	uid := result.User.ID
+	h.audit.Record(c.Request.Context(), audit.Event{
+		ActorUserID: &uid,
+		Action:      audit.ActionLoginSuccess,
+		Status:      audit.StatusSuccess,
+		IPAddress:   c.ClientIP(),
+		UserAgent:   c.GetHeader("User-Agent"),
+		Metadata:    map[string]any{"provider": provider, "mfa_required": loginResult.MFARequired},
+	})
 
 	// If this social login was initiated as part of an OIDC authorization transaction
 	// and no MFA step is required, resume /oidc/authorize directly.

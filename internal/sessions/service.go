@@ -191,11 +191,6 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 	}
 
 	now := time.Now()
-	if s.cfg.SessionIdleTTL > 0 && now.Sub(session.LastSeenAt) > s.cfg.SessionIdleTTL {
-		_ = s.repo.RevokeByIDInternal(ctx, session.ID)
-		return nil, nil, ErrSessionExpired
-	}
-
 	if now.After(session.ExpiresAt) {
 		_ = s.repo.RevokeByIDInternal(ctx, session.ID)
 		return nil, nil, ErrSessionExpired

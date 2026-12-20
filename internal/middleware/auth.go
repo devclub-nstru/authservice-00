@@ -38,14 +38,12 @@ func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFu
 			case errors.Is(err, sessions.ErrTokenExpired):
 				httpx.RespondError(c, http.StatusUnauthorized, "token_expired", "access token expired", nil)
 			case errors.Is(err, sessions.ErrSessionExpired):
-				sessions.ClearAuthCookies(c, cfg)
 				httpx.RespondError(c, http.StatusUnauthorized, "session_expired", "session expired", nil)
 			case errors.Is(err, sessions.ErrMFAPending):
 				httpx.RespondError(c, http.StatusForbidden, "mfa_pending", "mfa verification required", nil)
 			case errors.Is(err, sessions.ErrEmailNotVerified):
 				httpx.RespondError(c, http.StatusForbidden, "email_not_verified", "email verification required", nil)
 			default:
-				sessions.ClearAuthCookies(c, cfg)
 				if d := AllowKey("rl:session:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 30, 5*time.Minute); !d.Allowed {
 					WriteRateLimitHeaders(c, d)
 					httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please slow down", nil)

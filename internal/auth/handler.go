@@ -197,7 +197,9 @@ func (h *Handler) Refresh(c *gin.Context) {
 
 	result, err := h.service.Refresh(c.Request.Context(), refreshToken, deviceID)
 	if err != nil {
-		ClearAuthCookies(c, h.cfg)
+		if err == sessions.ErrDeviceMismatch {
+			ClearAuthCookies(c, h.cfg)
+		}
 		h.handleError(c, err)
 		return
 	}
