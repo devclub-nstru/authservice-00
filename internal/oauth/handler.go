@@ -206,7 +206,7 @@ func (h *Handler) renderCallback(c *gin.Context, redirect bool, errCode string, 
 	if errCode != "" {
 		callbackURL, _ = url.Parse(h.cfg.FrontendBaseURL + "/login")
 	} else {
-		callbackURL, _ = url.Parse(h.cfg.FrontendBaseURL + "/dashboard")
+		callbackURL, _ = url.Parse(h.cfg.FrontendBaseURL + "/")
 	}
 	query := callbackURL.Query()
 	if errCode != "" {
