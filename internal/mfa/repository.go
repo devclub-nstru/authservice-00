@@ -92,7 +92,7 @@ func (r *Repository) CreateChallenge(ctx context.Context, challenge Challenge) (
 	query := `
 		INSERT INTO mfa_challenges (user_id, challenge_token_hash, required_factors, verified_factors, email_code_hash, expires_at, device_id, ip_address, user_agent)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		RETURNING id, user_id, challenge_token_hash, required_factors, verified_factors, email_code_hash, expires_at, consumed_at, device_id, ip_address, user_agent, created_at`
+		RETURNING id, user_id, challenge_token_hash, required_factors, verified_factors, email_code_hash, expires_at, consumed_at, attempts, device_id, ip_address, user_agent, created_at`
 
 	row := r.db.QueryRow(ctx, query,
 		challenge.UserID,
@@ -110,25 +110,45 @@ func (r *Repository) CreateChallenge(ctx context.Context, challenge Challenge) (
 
 func (r *Repository) FindChallengeByTokenHash(ctx context.Context, tokenHash string) (*Challenge, error) {
 	query := `
-		SELECT id, user_id, challenge_token_hash, required_factors, verified_factors, email_code_hash, expires_at, consumed_at, device_id, ip_address, user_agent, created_at
+		SELECT id, user_id, challenge_token_hash, required_factors, verified_factors, email_code_hash, expires_at, consumed_at, attempts, device_id, ip_address, user_agent, created_at
 		FROM mfa_challenges WHERE challenge_token_hash = $1`
 
 	row := r.db.QueryRow(ctx, query, tokenHash)
 	return scanChallenge(row)
 }
 
-func (r *Repository) UpdateChallenge(ctx context.Context, challengeID uuid.UUID, verified []string, consumedAt *time.Time) error {
+func (r *Repository) ConsumeChallenge(ctx context.Context, challengeID uuid.UUID, verified []string, consumedAt *time.Time, maxAttempts int) (bool, error) {
 	verifiedJSON, err := json.Marshal(verified)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	query := `
 		UPDATE mfa_challenges
 		SET verified_factors = $2, consumed_at = $3
-		WHERE id = $1`
-	_, err = r.db.Exec(ctx, query, challengeID, verifiedJSON, consumedAt)
-	return err
+		WHERE id = $1
+		  AND consumed_at IS NULL
+		  AND expires_at > NOW()
+		  AND attempts < $4`
+	tag, err := r.db.Exec(ctx, query, challengeID, verifiedJSON, consumedAt, maxAttempts)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (r *Repository) IncrementChallengeAttempts(ctx context.Context, challengeID uuid.UUID, maxAttempts int) (int, error) {
+	query := `
+		UPDATE mfa_challenges
+		SET attempts = attempts + 1,
+		    consumed_at = CASE WHEN attempts + 1 >= $2 THEN NOW() ELSE consumed_at END
+		WHERE id = $1 AND consumed_at IS NULL
+		RETURNING attempts`
+	var attempts int
+	if err := r.db.QueryRow(ctx, query, challengeID, maxAttempts).Scan(&attempts); err != nil {
+		return 0, err
+	}
+	return attempts, nil
 }
 
 func (r *Repository) UpdateEmailCode(ctx context.Context, challengeID uuid.UUID, codeHash string, expiresAt time.Time) error {
@@ -172,6 +192,7 @@ func scanChallenge(row pgx.Row) (*Challenge, error) {
 		&challenge.EmailCodeHash,
 		&challenge.ExpiresAt,
 		&challenge.ConsumedAt,
+		&challenge.Attempts,
 		&challenge.DeviceID,
 		&challenge.IPAddress,
 		&challenge.UserAgent,

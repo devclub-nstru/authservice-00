@@ -122,7 +122,7 @@ func (h *Handler) start(c *gin.Context, provider string, mode string, userID *uu
 	userAgent := c.GetHeader("User-Agent")
 	txID := c.Query("tx")
 
-	url, err := h.svc.StartAuth(provider, mode, userID, deviceID, ipAddress, userAgent, txID)
+	url, err := h.svc.StartAuth(c.Request.Context(), provider, mode, userID, deviceID, ipAddress, userAgent, txID)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "oauth_start_failed", err.Error(), nil)
 		return

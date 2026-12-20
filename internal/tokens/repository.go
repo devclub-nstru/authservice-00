@@ -29,6 +29,14 @@ func (r *Repository) CreateEmailVerification(ctx context.Context, userID uuid.UU
 	return err
 }
 
+func (r *Repository) CreateEmailVerificationTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+	query := `
+		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at)
+		VALUES ($1, $2, $3)`
+	_, err := tx.Exec(ctx, query, userID, tokenHash, expiresAt)
+	return err
+}
+
 func (r *Repository) ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, error) {
 	return r.consumeToken(ctx, "email_verification_tokens", tokenHash)
 }

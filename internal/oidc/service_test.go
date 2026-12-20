@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"kael/internal/config"
+
 	"github.com/google/uuid"
 )
 
@@ -177,5 +179,79 @@ func TestBuildErrorRedirectURL(t *testing.T) {
 		!strings.Contains(got, "error_description=no+access") ||
 		!strings.Contains(got, "state=st123") {
 		t.Errorf("unexpected error redirect URL: %s", got)
+	}
+}
+
+func TestKeySetRotationAndJWKS(t *testing.T) {
+	oldKP, err := GenerateRSAKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateRSAKeyPair(old): %v", err)
+	}
+	newKP, err := GenerateRSAKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateRSAKeyPair(new): %v", err)
+	}
+	unknownKP, err := GenerateRSAKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateRSAKeyPair(unknown): %v", err)
+	}
+
+	issuer := "https://auth.example.com"
+	uid := uuid.New()
+	oldClaims := BuildIDTokenClaims(issuer, uid, "client_1", nil, "openid", "u@example.com", true, nil, nil, "sid-1", time.Hour)
+	oldTok, err := SignIDTokenRS256(oldKP, oldClaims)
+	if err != nil {
+		t.Fatalf("SignIDTokenRS256(old): %v", err)
+	}
+
+	rotatedKS, err := NewKeySet(newKP, &RSAPublicKey{PublicKey: &oldKP.PrivateKey.PublicKey, KeyID: oldKP.KeyID})
+	if err != nil {
+		t.Fatalf("NewKeySet: %v", err)
+	}
+
+	jwks := BuildJWKSFromKeySet(rotatedKS)
+	if len(jwks.Keys) != 2 {
+		t.Fatalf("expected 2 keys in JWKS, got %d", len(jwks.Keys))
+	}
+	if jwks.Keys[0].Kid != newKP.KeyID || jwks.Keys[1].Kid != oldKP.KeyID {
+		t.Fatalf("unexpected JWKS key order/kids: %+v", jwks.Keys)
+	}
+
+	// Token signed by previous key still verifies during rotation window
+	if _, err := VerifyIDTokenRS256WithKeySet(rotatedKS, issuer, oldTok); err != nil {
+		t.Fatalf("expected old key token to verify during rotation, got: %v", err)
+	}
+
+	// Token signed by new primary key verifies
+	newTok, err := SignIDTokenRS256(rotatedKS.Primary, oldClaims)
+	if err != nil {
+		t.Fatalf("SignIDTokenRS256(new): %v", err)
+	}
+	if _, err := VerifyIDTokenRS256WithKeySet(rotatedKS, issuer, newTok); err != nil {
+		t.Fatalf("expected new key token to verify, got: %v", err)
+	}
+
+	// Token signed by unknown key is rejected
+	unknownTok, err := SignIDTokenRS256(unknownKP, oldClaims)
+	if err != nil {
+		t.Fatalf("SignIDTokenRS256(unknown): %v", err)
+	}
+	if _, err := VerifyIDTokenRS256WithKeySet(rotatedKS, issuer, unknownTok); err == nil {
+		t.Fatal("expected unknown key token to be rejected")
+	}
+
+	// Once old key is retired, old token is rejected
+	retiredKS, err := NewKeySet(newKP)
+	if err != nil {
+		t.Fatalf("NewKeySet(retired): %v", err)
+	}
+	if _, err := VerifyIDTokenRS256WithKeySet(retiredKS, issuer, oldTok); err == nil {
+		t.Fatal("expected retired key token to be rejected")
+	}
+}
+
+func TestNewServiceRequiresOIDCPrivateKeyPath(t *testing.T) {
+	if _, err := NewService(&config.Config{}, nil, nil, nil, nil); err == nil {
+		t.Fatal("expected NewService to fail when OIDCPrivateKeyPath is empty")
 	}
 }

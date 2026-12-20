@@ -63,7 +63,7 @@ func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repositor
 	}
 }
 
-func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, deviceID string, ipAddress string, userAgent string, txID string) (string, error) {
+func (s *Service) StartAuth(ctx context.Context, provider string, mode string, userID *uuid.UUID, deviceID string, ipAddress string, userAgent string, txID string) (string, error) {
 	state, err := security.GenerateToken(16)
 	if err != nil {
 		return "", err
@@ -94,7 +94,7 @@ func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, dev
 	}
 
 	key := s.stateKey(state)
-	if err := s.redis.Set(context.Background(), key, encoded, s.cfg.OAuthStateTTL).Err(); err != nil {
+	if err := s.redis.Set(ctx, key, encoded, s.cfg.OAuthStateTTL).Err(); err != nil {
 		return "", err
 	}
 
@@ -108,7 +108,7 @@ func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, dev
 }
 
 func (s *Service) HandleCallback(ctx context.Context, provider string, code string, state string) (*CallbackResult, error) {
-	statePayload, err := s.consumeState(state)
+	statePayload, err := s.consumeState(ctx, state)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,7 @@ func (s *Service) HandleCallback(ctx context.Context, provider string, code stri
 		return nil, err
 	}
 
-	userInfo, err := s.fetchUserInfo(provider, token)
+	userInfo, err := s.fetchUserInfo(ctx, provider, token)
 	if err != nil {
 		return nil, err
 	}
@@ -275,18 +275,16 @@ func (s *Service) linkAccount(ctx context.Context, userID uuid.UUID, userInfo *P
 	return user, false, nil
 }
 
-func (s *Service) consumeState(state string) (map[string]string, error) {
+func (s *Service) consumeState(ctx context.Context, state string) (map[string]string, error) {
 	if s.redis == nil || state == "" {
 		return nil, ErrOAuthStateInvalid
 	}
 
 	key := s.stateKey(state)
-	data, err := s.redis.Get(context.Background(), key).Result()
+	data, err := s.redis.GetDel(ctx, key).Result()
 	if err != nil {
 		return nil, ErrOAuthStateInvalid
 	}
-
-	_ = s.redis.Del(context.Background(), key).Err()
 
 	var payload map[string]string
 	if err := json.Unmarshal([]byte(data), &payload); err != nil {
@@ -328,12 +326,12 @@ func (s *Service) oauthConfig(provider string) (*oauth2.Config, error) {
 	}
 }
 
-func (s *Service) fetchUserInfo(provider string, token *oauth2.Token) (*ProviderUser, error) {
+func (s *Service) fetchUserInfo(ctx context.Context, provider string, token *oauth2.Token) (*ProviderUser, error) {
 	switch provider {
 	case "google":
-		return s.fetchGoogleUser(token)
+		return s.fetchGoogleUser(ctx, token)
 	case "github":
-		return s.fetchGitHubUser(token)
+		return s.fetchGitHubUser(ctx, token)
 	default:
 		return nil, fmt.Errorf("unsupported provider: %s", provider)
 	}
@@ -347,13 +345,22 @@ type googleUser struct {
 	Picture       string `json:"picture"`
 }
 
-func (s *Service) fetchGoogleUser(token *oauth2.Token) (*ProviderUser, error) {
-	client := oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(token))
-	resp, err := client.Get("https://www.googleapis.com/oauth2/v2/userinfo?alt=json")
+func (s *Service) fetchGoogleUser(ctx context.Context, token *oauth2.Token) (*ProviderUser, error) {
+	ctxWithClient := context.WithValue(ctx, oauth2.HTTPClient, s.client)
+	client := oauth2.NewClient(ctxWithClient, oauth2.StaticTokenSource(token))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.googleapis.com/oauth2/v2/userinfo?alt=json", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("google userinfo returned status %d", resp.StatusCode)
+	}
 
 	var gu googleUser
 	if err := json.NewDecoder(resp.Body).Decode(&gu); err != nil {
@@ -384,13 +391,22 @@ type githubEmail struct {
 	Verified bool   `json:"verified"`
 }
 
-func (s *Service) fetchGitHubUser(token *oauth2.Token) (*ProviderUser, error) {
-	client := oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(token))
-	resp, err := client.Get("https://api.github.com/user")
+func (s *Service) fetchGitHubUser(ctx context.Context, token *oauth2.Token) (*ProviderUser, error) {
+	ctxWithClient := context.WithValue(ctx, oauth2.HTTPClient, s.client)
+	client := oauth2.NewClient(ctxWithClient, oauth2.StaticTokenSource(token))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("github userinfo returned status %d", resp.StatusCode)
+	}
 
 	var gu githubUser
 	if err := json.NewDecoder(resp.Body).Decode(&gu); err != nil {
@@ -400,11 +416,19 @@ func (s *Service) fetchGitHubUser(token *oauth2.Token) (*ProviderUser, error) {
 	email := gu.Email
 	verified := false
 	if email == "" {
-		emailResp, err := client.Get("https://api.github.com/user/emails")
+		emailReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user/emails", nil)
+		if err != nil {
+			return nil, err
+		}
+		emailResp, err := client.Do(emailReq)
 		if err != nil {
 			return nil, err
 		}
 		defer emailResp.Body.Close()
+
+		if emailResp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("github emails returned status %d", emailResp.StatusCode)
+		}
 
 		var emails []githubEmail
 		if err := json.NewDecoder(emailResp.Body).Decode(&emails); err != nil {

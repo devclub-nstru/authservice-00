@@ -264,24 +264,28 @@ func (h *Handler) Token(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.AuthenticateClient(c.Request.Context(), req.ClientID, req.ClientSecret); err != nil {
+	client, err := h.service.AuthenticateClient(c.Request.Context(), req.ClientID, req.ClientSecret)
+	if err != nil {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
-	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+req.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+		if d.ServiceUnavailable {
+			respondOAuth2Error(c, http.StatusServiceUnavailable, "temporarily_unavailable", "service temporarily unavailable")
+			return
+		}
 		middleware.WriteRateLimitHeaders(c, d)
 		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
 		return
 	}
 
 	var resp *TokenResponse
-	var err error
 
 	switch req.GrantType {
 	case "authorization_code":
-		resp, err = h.service.ExchangeCode(c.Request.Context(), req)
+		resp, err = h.service.ExchangeCode(c.Request.Context(), client, req)
 	case "refresh_token":
-		resp, err = h.service.RefreshTokens(c.Request.Context(), req)
+		resp, err = h.service.RefreshTokens(c.Request.Context(), client, req)
 	default:
 		respondOAuth2Error(c, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token")
 		return
@@ -350,16 +354,21 @@ func (h *Handler) Revoke(c *gin.Context) {
 	}
 
 	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
-	if err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret); err != nil {
+	client, err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret)
+	if err != nil {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
-	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+clientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+		if d.ServiceUnavailable {
+			respondOAuth2Error(c, http.StatusServiceUnavailable, "temporarily_unavailable", "service temporarily unavailable")
+			return
+		}
 		middleware.WriteRateLimitHeaders(c, d)
 		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
 		return
 	}
-	if err := h.service.Revoke(c.Request.Context(), clientID, clientSecret, req.Token); err != nil {
+	if err := h.service.Revoke(c.Request.Context(), client, req.Token); err != nil {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
@@ -505,7 +514,7 @@ func (h *Handler) Discovery(c *gin.Context) {
 // @Success      200 {object} JWKSDocument
 // @Router       /.well-known/jwks.json [get]
 func (h *Handler) JWKS(c *gin.Context) {
-	c.Header("Cache-Control", "public, max-age=3600")
+	c.Header("Cache-Control", "public, max-age=300")
 	c.JSON(http.StatusOK, h.service.JWKS())
 }
 
@@ -530,16 +539,21 @@ func (h *Handler) Introspect(c *gin.Context) {
 	}
 
 	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
-	if err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret); err != nil {
+	client, err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret)
+	if err != nil {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
-	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+clientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+		if d.ServiceUnavailable {
+			respondOAuth2Error(c, http.StatusServiceUnavailable, "temporarily_unavailable", "service temporarily unavailable")
+			return
+		}
 		middleware.WriteRateLimitHeaders(c, d)
 		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
 		return
 	}
-	resp, err := h.service.Introspect(c.Request.Context(), clientID, clientSecret, req.Token)
+	resp, err := h.service.Introspect(c.Request.Context(), client, req.Token)
 	if err != nil {
 		h.handleOAuth2SpecError(c, err)
 		return

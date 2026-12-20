@@ -1,6 +1,7 @@
 package workers
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"time"
@@ -8,6 +9,8 @@ import (
 	"kael/internal/cleanup"
 	"kael/internal/config"
 	"kael/internal/email"
+	"kael/internal/oidc"
+	"kael/internal/outbox"
 	"kael/internal/ques"
 
 	"github.com/hibiken/asynq"
@@ -50,12 +53,34 @@ func Run(cfg *config.Config, mailer *email.Client, pool *pgxpool.Pool) error {
 
 	log.Printf("Cleanup scheduler started (fast=%q, daily=%q)", cfg.CleanupFastCron, cfg.CleanupDailyCron)
 
+	asynqClient, err := ques.NewClient(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to create asynq client for outbox relay: %w", err)
+	}
+	defer asynqClient.Close()
+
+	relayCtx, cancelRelay := context.WithCancel(context.Background())
+	relayDone := make(chan struct{})
+	relay := outbox.NewRelay(pool, outbox.NewRepository(pool), asynqClient, 1*time.Second, 50)
+	go func() {
+		defer close(relayDone)
+		relay.Start(relayCtx)
+	}()
+	defer func() {
+		cancelRelay()
+		<-relayDone
+	}()
+	log.Println("Outbox relay started")
+
 	mux := asynq.NewServeMux()
 	emailConsumer := email.NewConsumer(mailer)
 	emailConsumer.Register(mux)
 
 	cleanupConsumer := cleanup.NewConsumer(pool, cfg)
 	cleanupConsumer.Register(mux)
+
+	backChannelLogoutConsumer := oidc.NewBackChannelLogoutConsumer()
+	backChannelLogoutConsumer.Register(mux)
 
 	return server.Run(mux)
 }

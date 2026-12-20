@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -18,19 +19,32 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 }
 
 func (r *Repository) Create(ctx context.Context, params CreateUserParams) (*User, error) {
+	return r.createWith(ctx, r.db, params)
+}
+
+func (r *Repository) CreateTx(ctx context.Context, tx pgx.Tx, params CreateUserParams) (*User, error) {
+	return r.createWith(ctx, tx, params)
+}
+
+type queryExecer interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func (r *Repository) createWith(ctx context.Context, q queryExecer, params CreateUserParams) (*User, error) {
 	query := `
 		INSERT INTO users (email, email_verified, password_hash, password_enabled, name, avatar_url)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id, email, email_verified, password_hash, password_enabled, name, avatar_url, created_at, updated_at, last_login_at`
 
-	row := r.db.QueryRow(ctx, query, params.Email, params.EmailVerified, params.PasswordHash, params.PasswordEnabled, params.Name, params.AvatarURL)
+	row := q.QueryRow(ctx, query, params.Email, params.EmailVerified, params.PasswordHash, params.PasswordEnabled, params.Name, params.AvatarURL)
 	user, err := scanUser(row)
 	if err != nil {
 		return nil, err
 	}
 
 	// Auto-bind any pending RBAC group assignments created before the user registered
-	_, _ = r.db.Exec(ctx, `UPDATE client_user_permission_groups SET user_id = $1 WHERE email = $2 AND user_id IS NULL`, user.ID, user.Email)
+	_, _ = q.Exec(ctx, `UPDATE client_user_permission_groups SET user_id = $1 WHERE email = $2 AND user_id IS NULL`, user.ID, user.Email)
 
 	return user, nil
 }

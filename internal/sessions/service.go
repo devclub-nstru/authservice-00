@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const lastSeenUpdateInterval = 2 * time.Minute
+
 var (
 	ErrSessionExpired   = errors.New("session expired")
 	ErrSessionInvalid   = errors.New("session invalid")
@@ -29,12 +31,14 @@ type TokenPair struct {
 }
 
 type Service struct {
-	repo *Repository
-	cfg  *config.Config
+	repo    *Repository
+	cfg     *config.Config
+	keyRing *KeyRing
 }
 
 func NewService(repo *Repository, cfg *config.Config) *Service {
-	return &Service{repo: repo, cfg: cfg}
+	kr, _ := NewKeyRing(cfg.AuthTokenSecret, cfg.AuthTokenPreviousSecrets)
+	return &Service{repo: repo, cfg: cfg, keyRing: kr}
 }
 
 func (s *Service) Create(ctx context.Context, userID uuid.UUID, deviceID string, ipAddress string, userAgent string) (*Session, *TokenPair, error) {
@@ -88,7 +92,7 @@ func (s *Service) ValidateAccess(ctx context.Context, accessToken string, cookie
 		return nil, ErrSessionInvalid
 	}
 
-	claims, err := VerifyToken([]byte(s.cfg.AuthTokenSecret), accessToken, TokenTypeAccess)
+	claims, err := VerifyTokenWithKeyRing(s.keyRing, accessToken, TokenTypeAccess)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +142,9 @@ func (s *Service) ValidateAccess(ctx context.Context, accessToken string, cookie
 		return nil, ErrSessionExpired
 	}
 
-	_ = s.repo.UpdateLastSeen(ctx, session.ID)
+	if now.Sub(session.LastSeenAt) > lastSeenUpdateInterval {
+		_ = s.repo.UpdateLastSeen(ctx, session.ID)
+	}
 	return session, nil
 }
 
@@ -147,7 +153,7 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 		return nil, nil, ErrSessionInvalid
 	}
 
-	claims, err := VerifyToken([]byte(s.cfg.AuthTokenSecret), refreshToken, TokenTypeRefresh)
+	claims, err := VerifyTokenWithKeyRing(s.keyRing, refreshToken, TokenTypeRefresh)
 	if err != nil {
 		if errors.Is(err, ErrTokenExpired) {
 			return nil, nil, ErrSessionExpired
@@ -169,7 +175,16 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 	}
 
 	hash := security.HashToken(refreshToken)
-	session, err := s.repo.FindByTokenHash(ctx, hash)
+
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	session, err := s.repo.FindByIDForUpdateTx(ctx, tx, sessionID)
 	if err != nil {
 		return nil, nil, ErrSessionInvalid
 	}
@@ -182,6 +197,10 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 		return nil, nil, ErrDeviceMismatch
 	}
 
+	if subtle.ConstantTimeCompare([]byte(session.TokenHash), []byte(hash)) != 1 {
+		return nil, nil, ErrSessionInvalid
+	}
+
 	if session.MFAPending {
 		return nil, nil, ErrMFAPending
 	}
@@ -192,7 +211,8 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 
 	now := time.Now()
 	if now.After(session.ExpiresAt) {
-		_ = s.repo.RevokeByIDInternal(ctx, session.ID)
+		_ = s.repo.RevokeByIDInternalTx(ctx, tx, session.ID, now)
+		_ = tx.Commit(ctx)
 		return nil, nil, ErrSessionExpired
 	}
 
@@ -202,7 +222,15 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 	}
 
 	newHash := security.HashToken(pair.RefreshToken)
-	if err := s.repo.RotateToken(ctx, session.ID, newHash, pair.RefreshExpiry); err != nil {
+	rotated, err := s.repo.RotateTokenTx(ctx, tx, session.ID, hash, newHash, pair.RefreshExpiry, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !rotated {
+		return nil, nil, ErrSessionInvalid
+	}
+
+	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, err
 	}
 
@@ -210,11 +238,10 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 }
 
 func (s *Service) mintTokenPair(userID uuid.UUID, sessionID uuid.UUID, deviceID string, now time.Time, refreshTTL time.Duration) (*TokenPair, error) {
-	secret := []byte(s.cfg.AuthTokenSecret)
 	accessExp := now.Add(s.cfg.AccessTokenTTL)
 	refreshExp := now.Add(refreshTTL)
 
-	accessToken, err := SignToken(secret, TokenClaims{
+	accessToken, err := SignTokenWithKeyRing(s.keyRing, TokenClaims{
 		Sub:      userID.String(),
 		Sid:      sessionID.String(),
 		DeviceID: deviceID,
@@ -227,7 +254,7 @@ func (s *Service) mintTokenPair(userID uuid.UUID, sessionID uuid.UUID, deviceID 
 		return nil, err
 	}
 
-	refreshToken, err := SignToken(secret, TokenClaims{
+	refreshToken, err := SignTokenWithKeyRing(s.keyRing, TokenClaims{
 		Sub:      userID.String(),
 		Sid:      sessionID.String(),
 		DeviceID: deviceID,

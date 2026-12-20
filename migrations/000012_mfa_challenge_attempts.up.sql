@@ -1,0 +1,2 @@
+ALTER TABLE mfa_challenges
+    ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;

@@ -2,7 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"kael/internal/audit"
@@ -15,6 +20,7 @@ import (
 	"kael/internal/middleware"
 	"kael/internal/oauth"
 	"kael/internal/oidc"
+	"kael/internal/outbox"
 	"kael/internal/ques"
 	"kael/internal/rbac"
 	"kael/internal/sessions"
@@ -58,6 +64,7 @@ func main() {
 	sessionsService := sessions.NewService(sessionsRepo, cfg)
 	mfaRepo := mfa.NewRepository(pool)
 	tokensRepo := tokens.NewRepository(pool)
+	outboxRepo := outbox.NewRepository(pool)
 	oauthRepo := oauth.NewRepository(pool)
 	clientsRepo := clients.NewRepository(pool)
 	oidcRepo := oidc.NewRepository(pool)
@@ -73,13 +80,13 @@ func main() {
 	auditHandler := audit.NewHandler(auditService)
 
 	oauthService := oauth.NewService(cfg, oauthRepo, usersRepo, redisClient)
-	authService, err := auth.NewService(cfg, usersRepo, sessionsService, mfaRepo, tokensRepo, oauthService, clientsRepo, oidcRepo, asynqClient)
+	authService, err := auth.NewService(cfg, pool, usersRepo, sessionsService, mfaRepo, tokensRepo, outboxRepo, oauthService, clientsRepo, oidcRepo, asynqClient)
 	if err != nil {
 		log.Fatal("Unable to initialize auth service:", err)
 	}
 	clientsService := clients.NewService(clientsRepo, usersRepo, redisClient, oidcRepo)
 	clientsHandler := clients.NewHandler(clientsService, auditService)
-	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo)
+	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo, asynqClient)
 	if err != nil {
 		log.Fatal("Unable to initialize OIDC service:", err)
 	}
@@ -127,8 +134,40 @@ func main() {
 		middleware.RateLimit("rl:clients:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 
-	log.Printf("Server starting on port %s", cfg.Port)
-	if err := r.Run(":" + cfg.Port); err != nil {
-		log.Fatal("Failed to start server:", err)
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("Server starting on port %s", cfg.Port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Fatal("Failed to start server:", err)
+		}
+	case <-ctx.Done():
+		log.Println("Shutdown signal received, draining in-flight requests...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("Graceful shutdown error: %v", err)
+		} else {
+			log.Println("Server stopped cleanly")
+		}
 	}
 }

@@ -26,6 +26,7 @@ type Challenge struct {
 	EmailCodeHash   *string
 	ExpiresAt       time.Time
 	ConsumedAt      *time.Time
+	Attempts        int
 	DeviceID        *string
 	IPAddress       *string
 	UserAgent       *string

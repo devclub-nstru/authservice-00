@@ -45,6 +45,54 @@ type RSAKeyPair struct {
 	KeyID      string
 }
 
+// RSAPublicKey holds a verification-only RSA public key alongside its key ID.
+type RSAPublicKey struct {
+	PublicKey *rsa.PublicKey
+	KeyID     string
+}
+
+// KeySet holds the active signing key and all public keys accepted for verification/JWKS.
+type KeySet struct {
+	Primary    *RSAKeyPair
+	VerifyKeys []*RSAPublicKey
+	byKID      map[string]*rsa.PublicKey
+}
+
+// NewKeySet constructs a KeySet with a required primary signing key and optional previous verification keys.
+func NewKeySet(primary *RSAKeyPair, previous ...*RSAPublicKey) (*KeySet, error) {
+	if primary == nil || primary.PrivateKey == nil {
+		return nil, fmt.Errorf("primary RSA key pair is required")
+	}
+
+	ks := &KeySet{
+		Primary: primary,
+		byKID:   make(map[string]*rsa.PublicKey, 1+len(previous)),
+	}
+
+	add := func(pub *rsa.PublicKey, kid string) {
+		if pub == nil || kid == "" {
+			return
+		}
+		if _, exists := ks.byKID[kid]; exists {
+			return
+		}
+		ks.byKID[kid] = pub
+		ks.VerifyKeys = append(ks.VerifyKeys, &RSAPublicKey{
+			PublicKey: pub,
+			KeyID:     kid,
+		})
+	}
+
+	add(&primary.PrivateKey.PublicKey, primary.KeyID)
+	for _, prev := range previous {
+		if prev != nil {
+			add(prev.PublicKey, prev.KeyID)
+		}
+	}
+
+	return ks, nil
+}
+
 // GenerateRSAKeyPair creates a new 2048-bit RSA key pair with a random KID.
 func GenerateRSAKeyPair() (*RSAKeyPair, error) {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -99,10 +147,23 @@ type JWKSDocument struct {
 	Keys []JWK `json:"keys"`
 }
 
-// BuildJWKS converts an RSA public key into a JWKS document.
+// BuildJWKS converts a single RSA key pair into a JWKS document.
 func BuildJWKS(kp *RSAKeyPair) *JWKSDocument {
-	pub := &kp.PrivateKey.PublicKey
+	return &JWKSDocument{
+		Keys: []JWK{publicKeyToJWK(&kp.PrivateKey.PublicKey, kp.KeyID)},
+	}
+}
 
+// BuildJWKSFromKeySet converts all active and retiring public keys in a KeySet into a JWKS document.
+func BuildJWKSFromKeySet(ks *KeySet) *JWKSDocument {
+	keys := make([]JWK, 0, len(ks.VerifyKeys))
+	for _, k := range ks.VerifyKeys {
+		keys = append(keys, publicKeyToJWK(k.PublicKey, k.KeyID))
+	}
+	return &JWKSDocument{Keys: keys}
+}
+
+func publicKeyToJWK(pub *rsa.PublicKey, kid string) JWK {
 	// Encode modulus and exponent in base64url (big-endian, no padding)
 	nBytes := pub.N.Bytes()
 	eBytes := make([]byte, 4)
@@ -110,17 +171,13 @@ func BuildJWKS(kp *RSAKeyPair) *JWKSDocument {
 	// Trim leading zero bytes from exponent
 	eBytes = eBytes[countLeadingZeros(eBytes):]
 
-	return &JWKSDocument{
-		Keys: []JWK{
-			{
-				Kty: "RSA",
-				Use: "sig",
-				Alg: "RS256",
-				Kid: kp.KeyID,
-				N:   base64.RawURLEncoding.EncodeToString(nBytes),
-				E:   base64.RawURLEncoding.EncodeToString(eBytes),
-			},
-		},
+	return JWK{
+		Kty: "RSA",
+		Use: "sig",
+		Alg: "RS256",
+		Kid: kid,
+		N:   base64.RawURLEncoding.EncodeToString(nBytes),
+		E:   base64.RawURLEncoding.EncodeToString(eBytes),
 	}
 }
 
@@ -151,10 +208,24 @@ func BuildIDTokenClaims(issuer string, userID uuid.UUID, clientID string, nonce 
 	return claims
 }
 
-// VerifyIDTokenRS256 verifies an RS256 ID token's header, signature, and issuer.
+// VerifyIDTokenRS256 verifies an RS256 ID token against a single key pair.
+func VerifyIDTokenRS256(kp *RSAKeyPair, expectedIssuer string, tokenStr string) (*IDTokenClaims, error) {
+	ks, err := NewKeySet(kp)
+	if err != nil {
+		return nil, err
+	}
+	return VerifyIDTokenRS256WithKeySet(ks, expectedIssuer, tokenStr)
+}
+
+// VerifyIDTokenRS256WithKeySet verifies an RS256 ID token's header, signature, and issuer
+// against any key in the KeySet (selecting by kid when present).
 // Expiration is intentionally not rejected here because OIDC RP-Initiated Logout
 // permits expired id_token_hint values.
-func VerifyIDTokenRS256(kp *RSAKeyPair, expectedIssuer string, tokenStr string) (*IDTokenClaims, error) {
+func VerifyIDTokenRS256WithKeySet(ks *KeySet, expectedIssuer string, tokenStr string) (*IDTokenClaims, error) {
+	if ks == nil || len(ks.VerifyKeys) == 0 {
+		return nil, ErrSigningKey
+	}
+
 	parts, headerEncoded, claimsEncoded, sigEncoded, err := splitJWT(tokenStr)
 	_ = parts
 	if err != nil {
@@ -177,14 +248,30 @@ func VerifyIDTokenRS256(kp *RSAKeyPair, expectedIssuer string, tokenStr string) 
 		return nil, fmt.Errorf("unexpected token typ %q", hdr.Typ)
 	}
 
-	// Verify signature
+	// Verify signature against matching kid (or any key in the set if kid is absent)
 	signingInput := headerEncoded + "." + claimsEncoded
 	digest := sha256.Sum256([]byte(signingInput))
 	sigBytes, err := base64.RawURLEncoding.DecodeString(sigEncoded)
 	if err != nil {
 		return nil, fmt.Errorf("invalid signature encoding")
 	}
-	if err := rsa.VerifyPKCS1v15(&kp.PrivateKey.PublicKey, crypto.SHA256, digest[:], sigBytes); err != nil {
+
+	verified := false
+	if hdr.Kid != "" {
+		if pub, ok := ks.byKID[hdr.Kid]; ok {
+			if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes); err == nil {
+				verified = true
+			}
+		}
+	} else {
+		for _, k := range ks.VerifyKeys {
+			if err := rsa.VerifyPKCS1v15(k.PublicKey, crypto.SHA256, digest[:], sigBytes); err == nil {
+				verified = true
+				break
+			}
+		}
+	}
+	if !verified {
 		return nil, fmt.Errorf("signature verification failed")
 	}
 
@@ -265,11 +352,66 @@ func LoadRSAKeyPairFromPEM(path string) (*RSAKeyPair, error) {
 		return nil, fmt.Errorf("unsupported PEM block type %q", block.Type)
 	}
 
-	// Derive a stable kid from the public modulus so it never changes between restarts.
-	h := sha256.Sum256(priv.PublicKey.N.Bytes())
-	kid := base64.RawURLEncoding.EncodeToString(h[:8]) // short but unique
+	return &RSAKeyPair{PrivateKey: priv, KeyID: deriveRSAKID(&priv.PublicKey)}, nil
+}
 
-	return &RSAKeyPair{PrivateKey: priv, KeyID: kid}, nil
+// LoadRSAPublicKeyFromPEM reads an RSA public key (or extracts the public key
+// from an RSA private key) from a PEM file and derives its stable KID.
+func LoadRSAPublicKeyFromPEM(path string) (*RSAPublicKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read OIDC verification key at %q: %w", path, err)
+	}
+
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM block found in %q", path)
+	}
+
+	var pub *rsa.PublicKey
+	switch block.Type {
+	case "PUBLIC KEY":
+		key, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid PKIX public key: %w", err)
+		}
+		var ok bool
+		pub, ok = key.(*rsa.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("PKIX public key is not RSA")
+		}
+	case "RSA PUBLIC KEY":
+		var err error
+		pub, err = x509.ParsePKCS1PublicKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid PKCS#1 public key: %w", err)
+		}
+	case "RSA PRIVATE KEY":
+		priv, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid PKCS#1 key: %w", err)
+		}
+		pub = &priv.PublicKey
+	case "PRIVATE KEY":
+		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid PKCS#8 key: %w", err)
+		}
+		priv, ok := key.(*rsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("PKCS#8 key is not RSA")
+		}
+		pub = &priv.PublicKey
+	default:
+		return nil, fmt.Errorf("unsupported PEM block type %q", block.Type)
+	}
+
+	return &RSAPublicKey{PublicKey: pub, KeyID: deriveRSAKID(pub)}, nil
+}
+
+func deriveRSAKID(pub *rsa.PublicKey) string {
+	h := sha256.Sum256(pub.N.Bytes())
+	return base64.RawURLEncoding.EncodeToString(h[:8])
 }
 
 func splitJWT(token string) (parts []string, header, claims, sig string, err error) {

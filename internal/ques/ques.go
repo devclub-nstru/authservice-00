@@ -16,9 +16,10 @@ const (
 )
 
 const (
-	TaskEmailVerification = "email:verification"
-	TaskPasswordReset     = "email:password_reset"
-	TaskEmailOTP          = "email:otp"
+	TaskEmailVerification     = "email:verification"
+	TaskPasswordReset         = "email:password_reset"
+	TaskEmailOTP              = "email:otp"
+	TaskOIDCBackChannelLogout = "oidc:backchannel_logout"
 
 	TaskCleanupFast  = "cleanup:fast"
 	TaskCleanupDaily = "cleanup:daily"

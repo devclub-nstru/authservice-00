@@ -44,10 +44,11 @@ func getRateLimitRedis() *redis.Client {
 
 // RateLimitDecision holds the result of a token bucket check or consumption.
 type RateLimitDecision struct {
-	Allowed       bool
-	Limit         int
-	Remaining     int
-	RetryAfterSec int
+	Allowed            bool
+	Limit              int
+	Remaining          int
+	RetryAfterSec      int
+	ServiceUnavailable bool
 }
 
 // redisTokenBucketScript atomically refills and consumes 1 token from a Redis-backed token bucket.
@@ -227,16 +228,18 @@ func getStore(name string, capacity, rate float64) *limiterStore {
 	return s
 }
 
-func evalBucket(name string, key string, limit int, window time.Duration, consume bool) RateLimitDecision {
+func evalBucket(ctx context.Context, name string, key string, limit int, window time.Duration, consume bool) RateLimitDecision {
 	if limit <= 0 || window <= 0 {
 		return RateLimitDecision{Allowed: true}
 	}
 
 	capacity := float64(limit)
 	rate := float64(limit) / window.Seconds()
-	store := getStore(name, capacity, rate)
 
 	if rc := getRateLimitRedis(); rc != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		ttlSec := int(math.Ceil(window.Seconds())) * 2
 		if ttlSec < 60 {
 			ttlSec = 60
@@ -246,7 +249,7 @@ func evalBucket(name string, key string, limit int, window time.Duration, consum
 			consumeFlag = 1
 		}
 		res, err := redisTokenBucketScript.Run(
-			context.Background(),
+			ctx,
 			rc,
 			[]string{name + ":" + key},
 			capacity,
@@ -255,28 +258,32 @@ func evalBucket(name string, key string, limit int, window time.Duration, consum
 			ttlSec,
 			consumeFlag,
 		).Int64Slice()
-		if err == nil && len(res) == 3 {
-			return RateLimitDecision{
-				Allowed:       res[0] == 1,
-				Limit:         limit,
-				Remaining:     int(res[1]),
-				RetryAfterSec: int(res[2]),
-			}
+		if err != nil || len(res) != 3 {
+			// Fail closed when Redis is configured but unreachable/erroring
+			return RateLimitDecision{Allowed: false, ServiceUnavailable: true}
+		}
+		return RateLimitDecision{
+			Allowed:       res[0] == 1,
+			Limit:         limit,
+			Remaining:     int(res[1]),
+			RetryAfterSec: int(res[2]),
 		}
 	}
 
+	// In-memory store is only used when Redis is not configured (e.g. unit tests).
+	store := getStore(name, capacity, rate)
 	return store.eval(key, consume)
 }
 
 // AllowKey consumes 1 token from a named bucket for the given key and returns the decision.
 // Useful for post-authentication rate limiting inside handlers (e.g. after verifying client_secret).
 func AllowKey(name string, key string, limit int, window time.Duration) RateLimitDecision {
-	return evalBucket(name, key, limit, window, true)
+	return evalBucket(context.Background(), name, key, limit, window, true)
 }
 
 // PeekKey checks whether a named bucket for the given key currently has >= 1 token without consuming.
 func PeekKey(name string, key string, limit int, window time.Duration) RateLimitDecision {
-	return evalBucket(name, key, limit, window, false)
+	return evalBucket(context.Background(), name, key, limit, window, false)
 }
 
 // WriteRateLimitHeaders writes standard rate-limit headers to the HTTP response.
@@ -445,7 +452,12 @@ func RateLimit(name string, limit int, window time.Duration, extractors ...KeyEx
 			key = "ip:" + NormalizeIP(c.ClientIP())
 		}
 
-		decision := evalBucket(name, key, limit, window, true)
+		decision := evalBucket(c.Request.Context(), name, key, limit, window, true)
+		if decision.ServiceUnavailable {
+			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "service temporarily unavailable", nil)
+			c.Abort()
+			return
+		}
 		WriteRateLimitHeaders(c, decision)
 
 		if !decision.Allowed {
@@ -480,7 +492,12 @@ func RateLimitIfKey(name string, limit int, window time.Duration, extractors ...
 			return
 		}
 
-		decision := evalBucket(name, key, limit, window, true)
+		decision := evalBucket(c.Request.Context(), name, key, limit, window, true)
+		if decision.ServiceUnavailable {
+			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "service temporarily unavailable", nil)
+			c.Abort()
+			return
+		}
 		WriteRateLimitHeaders(c, decision)
 
 		if !decision.Allowed {
@@ -518,7 +535,12 @@ func FailureRateLimit(name string, limit int, window time.Duration, isFailure fu
 			return
 		}
 
-		peek := evalBucket(name, key, limit, window, false)
+		peek := evalBucket(c.Request.Context(), name, key, limit, window, false)
+		if peek.ServiceUnavailable {
+			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "service temporarily unavailable", nil)
+			c.Abort()
+			return
+		}
 		if !peek.Allowed {
 			WriteRateLimitHeaders(c, peek)
 			httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please try again later", nil)
@@ -529,8 +551,10 @@ func FailureRateLimit(name string, limit int, window time.Duration, isFailure fu
 		c.Next()
 
 		if isFailure != nil && isFailure(c) {
-			decision := evalBucket(name, key, limit, window, true)
-			WriteRateLimitHeaders(c, decision)
+			decision := evalBucket(c.Request.Context(), name, key, limit, window, true)
+			if !decision.ServiceUnavailable {
+				WriteRateLimitHeaders(c, decision)
+			}
 		}
 	}
 }

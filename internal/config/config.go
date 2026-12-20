@@ -35,10 +35,11 @@ type Config struct {
 	SessionIdleTTL         time.Duration
 	DeviceCookieName       string
 	DeviceCookieTTL        time.Duration
-	AccessTokenCookieName  string
-	RefreshTokenCookieName string
-	AccessTokenTTL         time.Duration
-	AuthTokenSecret        string
+	AccessTokenCookieName    string
+	RefreshTokenCookieName   string
+	AccessTokenTTL           time.Duration
+	AuthTokenSecret          string
+	AuthTokenPreviousSecrets []string
 
 	BcryptCost int
 
@@ -82,8 +83,9 @@ type Config struct {
 	CleanupFastRetention   time.Duration
 	CleanupDailyRetention  time.Duration
 
-	OIDCPrivateKeyPath  string
-	OIDCCodeTTL         time.Duration
+	OIDCPrivateKeyPath   string
+	OIDCPreviousKeyPaths []string
+	OIDCCodeTTL          time.Duration
 	OIDCAccessTokenTTL  time.Duration
 	OIDCRefreshTokenTTL time.Duration
 	OIDCIssuer          string
@@ -121,10 +123,11 @@ func Load() (*Config, error) {
 		SessionIdleTTL:         getDuration("SESSION_IDLE_TTL", 24*time.Hour),
 		DeviceCookieName:       getString("DEVICE_COOKIE_NAME", "kael_device_id"),
 		DeviceCookieTTL:        getDuration("DEVICE_COOKIE_TTL", 365*24*time.Hour),
-		AccessTokenCookieName:  getString("ACCESS_TOKEN_COOKIE_NAME", "kael_access_token"),
-		RefreshTokenCookieName: getString("REFRESH_TOKEN_COOKIE_NAME", "kael_refresh_token"),
-		AccessTokenTTL:         getDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
-		AuthTokenSecret:        getString("AUTH_TOKEN_SECRET", ""),
+		AccessTokenCookieName:    getString("ACCESS_TOKEN_COOKIE_NAME", "kael_access_token"),
+		RefreshTokenCookieName:   getString("REFRESH_TOKEN_COOKIE_NAME", "kael_refresh_token"),
+		AccessTokenTTL:           getDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
+		AuthTokenSecret:          getString("AUTH_TOKEN_SECRET", ""),
+		AuthTokenPreviousSecrets: getStringSlice("AUTH_TOKEN_PREVIOUS_SECRETS"),
 
 		BcryptCost: getInt("BCRYPT_COST", 12),
 
@@ -168,8 +171,9 @@ func Load() (*Config, error) {
 		CleanupFastRetention:   getDuration("CLEANUP_FAST_RETENTION", time.Hour),
 		CleanupDailyRetention:  getDuration("CLEANUP_DAILY_RETENTION", 7*24*time.Hour),
 
-		OIDCPrivateKeyPath:  getString("OIDC_PRIVATE_KEY_PATH", ".keys/oidc_private.pem"),
-		OIDCCodeTTL:         getDuration("OIDC_CODE_TTL", 5*time.Minute),
+		OIDCPrivateKeyPath:   getString("OIDC_PRIVATE_KEY_PATH", ""),
+		OIDCPreviousKeyPaths: getStringSlice("OIDC_PREVIOUS_KEY_PATHS"),
+		OIDCCodeTTL:          getDuration("OIDC_CODE_TTL", 5*time.Minute),
 		OIDCAccessTokenTTL:  getDuration("OIDC_ACCESS_TOKEN_TTL", time.Hour),
 		OIDCRefreshTokenTTL: getDuration("OIDC_REFRESH_TOKEN_TTL", 30*24*time.Hour),
 		OIDCIssuer:          getString("OIDC_ISSUER", ""),
@@ -179,6 +183,11 @@ func Load() (*Config, error) {
 
 	if len(cfg.AuthTokenSecret) < 32 {
 		return nil, fmt.Errorf("AUTH_TOKEN_SECRET must be set and at least 32 bytes long")
+	}
+	for i, prev := range cfg.AuthTokenPreviousSecrets {
+		if len(prev) < 32 {
+			return nil, fmt.Errorf("AUTH_TOKEN_PREVIOUS_SECRETS[%d] must be at least 32 bytes long", i)
+		}
 	}
 
 	return cfg, nil

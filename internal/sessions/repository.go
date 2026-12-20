@@ -61,6 +61,10 @@ func (r *Repository) FindByTokenHash(ctx context.Context, tokenHash string) (*Se
 	return scanSession(row)
 }
 
+func (r *Repository) BeginTx(ctx context.Context) (pgx.Tx, error) {
+	return r.db.Begin(ctx)
+}
+
 func (r *Repository) FindByID(ctx context.Context, sessionID uuid.UUID) (*Session, error) {
 	query := `
 		SELECT s.id, s.user_id, s.device_id, s.session_token_hash, s.ip_address, s.user_agent, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, s.is_active, s.mfa_pending, u.email_verified
@@ -68,6 +72,17 @@ func (r *Repository) FindByID(ctx context.Context, sessionID uuid.UUID) (*Sessio
 		JOIN users u ON s.user_id = u.id
 		WHERE s.id = $1`
 	row := r.db.QueryRow(ctx, query, sessionID)
+	return scanSession(row)
+}
+
+func (r *Repository) FindByIDForUpdateTx(ctx context.Context, tx pgx.Tx, sessionID uuid.UUID) (*Session, error) {
+	query := `
+		SELECT s.id, s.user_id, s.device_id, s.session_token_hash, s.ip_address, s.user_agent, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, s.is_active, s.mfa_pending, u.email_verified
+		FROM sessions s
+		JOIN users u ON s.user_id = u.id
+		WHERE s.id = $1
+		FOR UPDATE OF s`
+	row := tx.QueryRow(ctx, query, sessionID)
 	return scanSession(row)
 }
 
@@ -119,6 +134,18 @@ func (r *Repository) RotateToken(ctx context.Context, sessionID uuid.UUID, token
 	return err
 }
 
+func (r *Repository) RotateTokenTx(ctx context.Context, tx pgx.Tx, sessionID uuid.UUID, oldTokenHash string, newTokenHash string, expiresAt time.Time, now time.Time) (bool, error) {
+	query := `
+		UPDATE sessions
+		SET session_token_hash = $2, expires_at = $3, last_seen_at = $4
+		WHERE id = $1 AND session_token_hash = $5`
+	tag, err := tx.Exec(ctx, query, sessionID, newTokenHash, expiresAt, now, oldTokenHash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (r *Repository) MarkConsumed(ctx context.Context, sessionID uuid.UUID) error {
 	query := `UPDATE sessions SET mfa_pending = false, is_active = true WHERE id = $1`
 	_, err := r.db.Exec(ctx, query, sessionID)
@@ -134,6 +161,12 @@ func (r *Repository) RevokeByTokenHash(ctx context.Context, tokenHash string) er
 func (r *Repository) RevokeByIDInternal(ctx context.Context, sessionID uuid.UUID) error {
 	query := `UPDATE sessions SET revoked_at = $2, is_active = false WHERE id = $1`
 	_, err := r.db.Exec(ctx, query, sessionID, time.Now())
+	return err
+}
+
+func (r *Repository) RevokeByIDInternalTx(ctx context.Context, tx pgx.Tx, sessionID uuid.UUID, now time.Time) error {
+	query := `UPDATE sessions SET revoked_at = $2, is_active = false WHERE id = $1`
+	_, err := tx.Exec(ctx, query, sessionID, now)
 	return err
 }
 

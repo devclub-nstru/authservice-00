@@ -12,6 +12,7 @@ import (
 	"kael/internal/config"
 	"kael/internal/email"
 	"kael/internal/mfa"
+	"kael/internal/outbox"
 	"kael/internal/ques"
 	"kael/internal/security"
 	"kael/internal/sessions"
@@ -21,11 +22,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
-	emailVerificationTTL = 24 * time.Hour
-	passwordResetTTL     = 30 * time.Minute
+	emailVerificationTTL    = 24 * time.Hour
+	passwordResetTTL        = 30 * time.Minute
+	maxMFAChallengeAttempts = 5
 )
 
 var (
@@ -40,10 +44,12 @@ var (
 
 type Service struct {
 	cfg               *config.Config
+	db                *pgxpool.Pool
 	usersRepo         *users.Repository
 	sessions          *sessions.Service
 	mfaRepo           *mfa.Repository
 	tokensRepo        *tokens.Repository
+	outboxRepo        *outbox.Repository
 	oauthLister       OAuthProviderLister
 	clientConnections ClientConnectionStore
 	oidcTokens        OIDCTokenRevoker
@@ -86,7 +92,7 @@ type LoginResult struct {
 	DeviceID    string
 }
 
-func NewService(cfg *config.Config, usersRepo *users.Repository, sessionsService *sessions.Service, mfaRepo *mfa.Repository, tokensRepo *tokens.Repository, oauthLister OAuthProviderLister, clientConnections ClientConnectionStore, oidcTokens OIDCTokenRevoker, asynqClient *asynq.Client) (*Service, error) {
+func NewService(cfg *config.Config, db *pgxpool.Pool, usersRepo *users.Repository, sessionsService *sessions.Service, mfaRepo *mfa.Repository, tokensRepo *tokens.Repository, outboxRepo *outbox.Repository, oauthLister OAuthProviderLister, clientConnections ClientConnectionStore, oidcTokens OIDCTokenRevoker, asynqClient *asynq.Client) (*Service, error) {
 	var key []byte
 	var err error
 	if cfg.TOTPEncryptionKey != "" {
@@ -98,10 +104,12 @@ func NewService(cfg *config.Config, usersRepo *users.Repository, sessionsService
 
 	return &Service{
 		cfg:               cfg,
+		db:                db,
 		usersRepo:         usersRepo,
 		sessions:          sessionsService,
 		mfaRepo:           mfaRepo,
 		tokensRepo:        tokensRepo,
+		outboxRepo:        outboxRepo,
 		oauthLister:       oauthLister,
 		clientConnections: clientConnections,
 		oidcTokens:        oidcTokens,
@@ -174,12 +182,36 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 		return nil, err
 	}
 
+	verifyToken, err := security.GenerateToken(32)
+	if err != nil {
+		return nil, err
+	}
+	verifyHash := security.HashToken(verifyToken)
+	verifyExpires := time.Now().Add(emailVerificationTTL)
+	verifyURL := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, verifyToken)
+	emailPayload, err := json.Marshal(email.TaskPayload{
+		To:      req.Email,
+		Subject: "Verify your email",
+		Text:    fmt.Sprintf("Verify your email: %s", verifyURL),
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	var name *string
 	if req.Name != "" {
 		name = &req.Name
 	}
 
-	user, err := s.usersRepo.Create(ctx, users.CreateUserParams{
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	user, err := s.usersRepo.CreateTx(ctx, tx, users.CreateUserParams{
 		Email:           req.Email,
 		EmailVerified:   false,
 		PasswordHash:    &passwordHash,
@@ -187,10 +219,22 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 		Name:            name,
 	})
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil, ErrUserExists
+		}
 		return nil, err
 	}
 
-	if err := s.sendVerificationEmail(ctx, user); err != nil {
+	if err := s.tokensRepo.CreateEmailVerificationTx(ctx, tx, user.ID, verifyHash, verifyExpires); err != nil {
+		return nil, err
+	}
+
+	if err := s.outboxRepo.InsertTx(ctx, tx, ques.TaskEmailVerification, ques.QueueDefault, emailPayload); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 
@@ -277,7 +321,7 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 		return nil, ErrEmailNotVerified
 	}
 
-	if challenge.ConsumedAt != nil || time.Now().After(challenge.ExpiresAt) {
+	if challenge.ConsumedAt != nil || time.Now().After(challenge.ExpiresAt) || challenge.Attempts >= maxMFAChallengeAttempts {
 		return nil, ErrMFANotConfigured
 	}
 
@@ -294,7 +338,9 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 		if challenge.EmailCodeHash == nil {
 			return nil, ErrMFANotConfigured
 		}
-		if security.HashToken(code+":"+challengeToken) != *challenge.EmailCodeHash {
+		computed := security.HashToken(code + ":" + challengeToken)
+		if subtle.ConstantTimeCompare([]byte(computed), []byte(*challenge.EmailCodeHash)) != 1 {
+			_, _ = s.mfaRepo.IncrementChallengeAttempts(ctx, challenge.ID, maxMFAChallengeAttempts)
 			return nil, mfa.ErrInvalidCode
 		}
 	case "totp":
@@ -310,6 +356,7 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 			return nil, err
 		}
 		if !mfa.VerifyTOTP(string(secret), code) {
+			_, _ = s.mfaRepo.IncrementChallengeAttempts(ctx, challenge.ID, maxMFAChallengeAttempts)
 			return nil, mfa.ErrInvalidCode
 		}
 	default:
@@ -329,8 +376,12 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 		deviceID = *challenge.DeviceID
 	}
 
-	if err := s.mfaRepo.UpdateChallenge(ctx, challenge.ID, updated, consumedAt); err != nil {
+	consumed, err := s.mfaRepo.ConsumeChallenge(ctx, challenge.ID, updated, consumedAt, maxMFAChallengeAttempts)
+	if err != nil {
 		return nil, err
+	}
+	if !consumed {
+		return nil, ErrMFANotConfigured
 	}
 
 	if consumedAt == nil {
@@ -374,7 +425,7 @@ func (s *Service) TriggerMFA(ctx context.Context, challengeToken string, factor 
 		return ErrMFANotConfigured
 	}
 
-	if challenge.ConsumedAt != nil || time.Now().After(challenge.ExpiresAt) {
+	if challenge.ConsumedAt != nil || time.Now().After(challenge.ExpiresAt) || challenge.Attempts >= maxMFAChallengeAttempts {
 		return ErrMFANotConfigured
 	}
 

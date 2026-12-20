@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,10 +17,12 @@ import (
 
 	"kael/internal/clients"
 	"kael/internal/config"
+	"kael/internal/ques"
 	"kael/internal/security"
 	"kael/internal/users"
 
 	"github.com/google/uuid"
+	"github.com/hibiken/asynq"
 )
 
 var (
@@ -48,24 +52,32 @@ type Service struct {
 	repo       *Repository
 	clientRepo *clients.Repository
 	usersRepo  *users.Repository
-	keyPair    *RSAKeyPair
+	keySet     *KeySet
+	asynq      *asynq.Client
 }
 
-func NewService(cfg *config.Config, repo *Repository, clientRepo *clients.Repository, usersRepo *users.Repository) (*Service, error) {
-	var kp *RSAKeyPair
-	var err error
+func NewService(cfg *config.Config, repo *Repository, clientRepo *clients.Repository, usersRepo *users.Repository, asynqClient *asynq.Client) (*Service, error) {
+	if cfg.OIDCPrivateKeyPath == "" {
+		return nil, errors.New("OIDC_PRIVATE_KEY_PATH must be set")
+	}
 
-	if cfg.OIDCPrivateKeyPath != "" {
-		kp, err = LoadRSAKeyPairFromPEM(cfg.OIDCPrivateKeyPath)
+	primary, err := LoadRSAKeyPairFromPEM(cfg.OIDCPrivateKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("OIDC: %w", err)
+	}
+
+	prevKeys := make([]*RSAPublicKey, 0, len(cfg.OIDCPreviousKeyPaths))
+	for _, p := range cfg.OIDCPreviousKeyPaths {
+		pk, err := LoadRSAPublicKeyFromPEM(p)
 		if err != nil {
-			return nil, fmt.Errorf("OIDC: %w", err)
+			return nil, fmt.Errorf("OIDC previous key %q: %w", p, err)
 		}
-	} else {
-		// No path configured — generate an ephemeral key (tokens won't survive restarts)
-		kp, err = GenerateRSAKeyPair()
-		if err != nil {
-			return nil, err
-		}
+		prevKeys = append(prevKeys, pk)
+	}
+
+	keySet, err := NewKeySet(primary, prevKeys...)
+	if err != nil {
+		return nil, fmt.Errorf("OIDC: %w", err)
 	}
 
 	return &Service{
@@ -73,7 +85,8 @@ func NewService(cfg *config.Config, repo *Repository, clientRepo *clients.Reposi
 		repo:       repo,
 		clientRepo: clientRepo,
 		usersRepo:  usersRepo,
-		keyPair:    kp,
+		keySet:     keySet,
+		asynq:      asynqClient,
 	}, nil
 }
 
@@ -534,10 +547,9 @@ func (s *Service) issuer() string {
 	return s.cfg.APIBaseURL
 }
 
-// AuthenticateClient verifies client_id and client_secret in constant time.
-func (s *Service) AuthenticateClient(ctx context.Context, clientID string, clientSecret string) error {
-	_, err := s.authenticateClient(ctx, clientID, clientSecret)
-	return err
+// AuthenticateClient verifies client_id and client_secret in constant time and returns the client.
+func (s *Service) AuthenticateClient(ctx context.Context, clientID string, clientSecret string) (*clients.Client, error) {
+	return s.authenticateClient(ctx, clientID, clientSecret)
 }
 
 func (s *Service) authenticateClient(ctx context.Context, clientID string, clientSecret string) (*clients.Client, error) {
@@ -558,10 +570,9 @@ func (s *Service) authenticateClient(ctx context.Context, clientID string, clien
 	return client, nil
 }
 
-func (s *Service) ExchangeCode(ctx context.Context, req TokenRequest) (*TokenResponse, error) {
-	client, err := s.authenticateClient(ctx, req.ClientID, req.ClientSecret)
-	if err != nil {
-		return nil, err
+func (s *Service) ExchangeCode(ctx context.Context, client *clients.Client, req TokenRequest) (*TokenResponse, error) {
+	if client == nil {
+		return nil, ErrInvalidClient
 	}
 
 	codeHash := security.HashToken(req.Code)
@@ -615,10 +626,9 @@ func (s *Service) ExchangeCode(ctx context.Context, req TokenRequest) (*TokenRes
 	return s.issueTokens(ctx, client, authCode.UserID, authCode.SessionID, authCode.Scope, authCode.Nonce)
 }
 
-func (s *Service) RefreshTokens(ctx context.Context, req TokenRequest) (*TokenResponse, error) {
-	client, err := s.authenticateClient(ctx, req.ClientID, req.ClientSecret)
-	if err != nil {
-		return nil, err
+func (s *Service) RefreshTokens(ctx context.Context, client *clients.Client, req TokenRequest) (*TokenResponse, error) {
+	if client == nil {
+		return nil, ErrInvalidClient
 	}
 
 	refreshHash := security.HashToken(req.RefreshToken)
@@ -709,10 +719,9 @@ func (s *Service) UserInfo(ctx context.Context, accessToken string) (*UserInfoRe
 	return resp, nil
 }
 
-func (s *Service) Revoke(ctx context.Context, clientID string, clientSecret string, rawToken string) error {
-	client, err := s.authenticateClient(ctx, clientID, clientSecret)
-	if err != nil {
-		return err
+func (s *Service) Revoke(ctx context.Context, client *clients.Client, rawToken string) error {
+	if client == nil {
+		return ErrInvalidClient
 	}
 
 	tokenHash := security.HashToken(rawToken)
@@ -746,13 +755,12 @@ func (s *Service) LogoutClientForUser(ctx context.Context, userID uuid.UUID, cli
 }
 
 func (s *Service) JWKS() *JWKSDocument {
-	return BuildJWKS(s.keyPair)
+	return BuildJWKSFromKeySet(s.keySet)
 }
 
-func (s *Service) Introspect(ctx context.Context, clientID string, clientSecret string, rawToken string) (*IntrospectResponse, error) {
-	client, err := s.authenticateClient(ctx, clientID, clientSecret)
-	if err != nil {
-		return nil, err
+func (s *Service) Introspect(ctx context.Context, client *clients.Client, rawToken string) (*IntrospectResponse, error) {
+	if client == nil {
+		return nil, ErrInvalidClient
 	}
 
 	inactive := &IntrospectResponse{Active: false}
@@ -843,7 +851,7 @@ func (s *Service) issueTokens(ctx context.Context, client *clients.Client, userI
 		Jti:      jti,
 	}
 
-	rawAccess, err := SignAccessTokenRS256(s.keyPair, accessTokenClaims)
+	rawAccess, err := SignAccessTokenRS256(s.keySet.Primary, accessTokenClaims)
 	if err != nil {
 		return nil, err
 	}
@@ -879,7 +887,7 @@ func (s *Service) issueTokens(ctx context.Context, client *clients.Client, userI
 			s.cfg.OIDCAccessTokenTTL,
 		)
 
-		idToken, err = SignIDTokenRS256(s.keyPair, claims)
+		idToken, err = SignIDTokenRS256(s.keySet.Primary, claims)
 		if err != nil {
 			return nil, err
 		}
@@ -1016,24 +1024,26 @@ func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) 
 		}
 		clientIDs = append(clientIDs, id)
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
-	for _, clientID := range clientIDs {
-		client, err := s.clientRepo.FindByID(ctx, clientID)
-		if err != nil {
-			continue
-		}
-
+	if len(clientIDs) > 0 {
 		var userID uuid.UUID
-		err = s.repo.db.QueryRow(ctx, `
-			SELECT user_id FROM sessions WHERE id = $1`,
-			sessionID,
-		).Scan(&userID)
-		if err != nil {
-			continue
-		}
+		if err := s.repo.db.QueryRow(ctx, `SELECT user_id FROM sessions WHERE id = $1`, sessionID).Scan(&userID); err != nil {
+			log.Printf("oidc single logout: failed to load user_id for session %s: %v", sessionID, err)
+		} else {
+			for _, clientID := range clientIDs {
+				client, err := s.clientRepo.FindByID(ctx, clientID)
+				if err != nil {
+					log.Printf("oidc single logout: failed to load client %s: %v", clientID, err)
+					continue
+				}
 
-		if client.BackChannelLogoutURI != nil && *client.BackChannelLogoutURI != "" {
-			s.triggerBackChannelLogout(ctx, client.ClientID, *client.BackChannelLogoutURI, userID, sessionID)
+				if client.BackChannelLogoutURI != nil && *client.BackChannelLogoutURI != "" {
+					s.enqueueBackChannelLogout(ctx, client.ClientID, *client.BackChannelLogoutURI, userID, sessionID)
+				}
+			}
 		}
 	}
 
@@ -1046,7 +1056,12 @@ func (s *Service) PerformSingleLogout(ctx context.Context, sessionID uuid.UUID) 
 	return err
 }
 
-func (s *Service) triggerBackChannelLogout(ctx context.Context, clientID string, backChannelURI string, userID uuid.UUID, sessionID uuid.UUID) {
+func (s *Service) enqueueBackChannelLogout(ctx context.Context, clientID string, backChannelURI string, userID uuid.UUID, sessionID uuid.UUID) {
+	if s.asynq == nil {
+		log.Printf("oidc backchannel logout skipped for client %s: asynq client not configured", clientID)
+		return
+	}
+
 	issuer := s.cfg.OIDCIssuer
 	if issuer == "" {
 		issuer = s.cfg.APIBaseURL
@@ -1064,31 +1079,30 @@ func (s *Service) triggerBackChannelLogout(ctx context.Context, clientID string,
 		},
 	}
 
-	logoutToken, err := SignLogoutTokenRS256(s.keyPair, claims)
+	logoutToken, err := SignLogoutTokenRS256(s.keySet.Primary, claims)
 	if err != nil {
+		log.Printf("oidc backchannel logout: failed to sign logout token for client %s: %v", clientID, err)
 		return
 	}
 
-	go func() {
-		reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+	data, err := json.Marshal(BackChannelLogoutPayload{
+		ClientID:       clientID,
+		BackChannelURI: backChannelURI,
+		LogoutToken:    logoutToken,
+	})
+	if err != nil {
+		log.Printf("oidc backchannel logout: failed to marshal payload for client %s: %v", clientID, err)
+		return
+	}
 
-		val := url.Values{}
-		val.Set("logout_token", logoutToken)
-
-		req, err := http.NewRequestWithContext(reqCtx, "POST", backChannelURI, strings.NewReader(val.Encode()))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-		client := newSSRFSafeHTTPClient(5 * time.Second)
-		resp, err := client.Do(req)
-		if err != nil {
-			return
-		}
-		defer resp.Body.Close()
-	}()
+	if _, err := s.asynq.EnqueueContext(
+		ctx,
+		asynq.NewTask(ques.TaskOIDCBackChannelLogout, data),
+		asynq.Queue(ques.QueueDefault),
+		asynq.MaxRetry(5),
+	); err != nil {
+		log.Printf("oidc backchannel logout: failed to enqueue task for client %s: %v", clientID, err)
+	}
 }
 
 func isRestrictedIP(ip net.IP) bool {
@@ -1114,7 +1128,7 @@ func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 			}
 			for _, ipAddr := range ips {
 				if isRestrictedIP(ipAddr.IP) {
-					return nil, fmt.Errorf("refusing connection to restricted IP %s", ipAddr.IP.String())
+					return nil, fmt.Errorf("%w: refusing connection to %s", errRestrictedIP, ipAddr.IP.String())
 				}
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
@@ -1153,7 +1167,7 @@ func (s *Service) ValidatePostLogoutRedirectURI(ctx context.Context, clientID st
 }
 
 func (s *Service) VerifyIDToken(tokenStr string) (*IDTokenClaims, error) {
-	return VerifyIDTokenRS256(s.keyPair, s.issuer(), tokenStr)
+	return VerifyIDTokenRS256WithKeySet(s.keySet, s.issuer(), tokenStr)
 }
 
 // checkUserAccess evaluates whether userID is permitted to access client.
