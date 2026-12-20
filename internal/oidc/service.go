@@ -40,6 +40,7 @@ var (
 	ErrTransactionConsumed = errors.New("authorization transaction already processed")
 	ErrTransactionInvalid  = errors.New("invalid authorization transaction")
 	ErrConsentDenied       = errors.New("user denied authorization request")
+	ErrAccessDenied        = errors.New("user does not have access to this application")
 )
 
 type Service struct {
@@ -89,11 +90,13 @@ type AuthorizeParams struct {
 }
 
 type AuthorizeResult struct {
-	ActionRequired string // redirect_client, redirect_login, redirect_consent
-	RedirectURI    string
-	Code           string
-	State          string
-	TransactionID  string
+	ActionRequired   string // redirect_client, redirect_login, redirect_consent, redirect_error
+	RedirectURI      string
+	Code             string
+	State            string
+	TransactionID    string
+	Error            string
+	ErrorDescription string
 }
 
 func (s *Service) Authorize(ctx context.Context, params AuthorizeParams, userID uuid.UUID, sessionID uuid.UUID) (*AuthorizeResult, error) {
@@ -208,6 +211,26 @@ func (s *Service) Authorize(ctx context.Context, params AuthorizeParams, userID 
 		}, nil
 	}
 
+	// 1b. Enforce per-app access control for restricted clients
+	allowed, err := s.checkUserAccess(ctx, client, userID, true)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		_, _ = s.repo.UpdateTransactionStatusIfPending(ctx, tx.ID, "denied")
+		stateStr := ""
+		if tx.State != nil {
+			stateStr = *tx.State
+		}
+		return &AuthorizeResult{
+			ActionRequired:   "redirect_error",
+			RedirectURI:      tx.RedirectURI,
+			State:            stateStr,
+			Error:            "access_denied",
+			ErrorDescription: ErrAccessDenied.Error(),
+		}, nil
+	}
+
 	// 2. Authenticated -> Check consent
 	hasConsent, _, _ := s.checkConsent(ctx, userID, client.ID, tx.Scope)
 
@@ -302,6 +325,14 @@ func (s *Service) GetConsentDetails(ctx context.Context, txID string, userID uui
 	client, err := s.clientRepo.FindByID(ctx, tx.ClientPK)
 	if err != nil {
 		return nil, ErrInvalidClient
+	}
+
+	allowed, err := s.checkUserAccess(ctx, client, userID, false)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrAccessDenied
 	}
 
 	user, err := s.usersRepo.FindByID(ctx, userID)
@@ -409,6 +440,21 @@ func (s *Service) SubmitConsent(ctx context.Context, req ConsentSubmitRequest, u
 
 	if req.Decision != "allow" {
 		return nil, errors.New("invalid decision value")
+	}
+
+	allowed, err := s.checkUserAccess(ctx, client, userID, true)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		_, _ = s.repo.UpdateTransactionStatusIfPending(ctx, tx.ID, "denied")
+		stateStr := ""
+		if tx.State != nil {
+			stateStr = *tx.State
+		}
+		return &ConsentSubmitResponse{
+			RedirectURL: buildErrorRedirectURL(tx.RedirectURI, "access_denied", ErrAccessDenied.Error(), stateStr),
+		}, nil
 	}
 
 	claimed, err := s.repo.UpdateTransactionStatusIfPending(ctx, tx.ID, "approved")
@@ -544,6 +590,14 @@ func (s *Service) ExchangeCode(ctx context.Context, req TokenRequest) (*TokenRes
 		return nil, ErrSessionInactive
 	}
 
+	allowed, err := s.checkUserAccess(ctx, client, authCode.UserID, false)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrAccessDenied
+	}
+
 	consumed, err := s.repo.ConsumeAuthCode(ctx, authCode.ID)
 	if err != nil {
 		return nil, err
@@ -582,6 +636,14 @@ func (s *Service) RefreshTokens(ctx context.Context, req TokenRequest) (*TokenRe
 		return nil, ErrSessionInactive
 	}
 
+	allowed, err := s.checkUserAccess(ctx, client, token.UserID, false)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrAccessDenied
+	}
+
 	revoked, err := s.repo.RevokeToken(ctx, token.ID)
 	if err != nil {
 		return nil, err
@@ -607,6 +669,18 @@ func (s *Service) UserInfo(ctx context.Context, accessToken string) (*UserInfoRe
 	active, err := s.repo.IsSessionNotRevoked(ctx, token.SessionID)
 	if err != nil || !active {
 		return nil, ErrSessionInactive
+	}
+
+	client, err := s.clientRepo.FindByID(ctx, token.ClientPK)
+	if err != nil {
+		return nil, ErrInvalidClient
+	}
+	allowed, err := s.checkUserAccess(ctx, client, token.UserID, false)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrAccessDenied
 	}
 
 	user, err := s.usersRepo.FindByID(ctx, token.UserID)
@@ -685,6 +759,11 @@ func (s *Service) Introspect(ctx context.Context, clientID string, clientSecret 
 
 	active, err := s.repo.IsSessionNotRevoked(ctx, token.SessionID)
 	if err != nil || !active {
+		return inactive, nil
+	}
+
+	allowed, err := s.checkUserAccess(ctx, client, token.UserID, false)
+	if err != nil || !allowed {
 		return inactive, nil
 	}
 
@@ -1068,7 +1147,7 @@ func (s *Service) ValidatePostLogoutRedirectURI(ctx context.Context, clientID st
 	query := `
 		SELECT EXISTS(
 			SELECT 1
-			FROM client_redirect_uris r
+			FROM client_post_logout_redirect_uris r
 			JOIN clients c ON c.id = r.client_id
 			WHERE c.client_id = $1 AND r.uri = $2
 		)`
@@ -1082,4 +1161,79 @@ func (s *Service) ValidatePostLogoutRedirectURI(ctx context.Context, clientID st
 
 func (s *Service) VerifyIDToken(tokenStr string) (*IDTokenClaims, error) {
 	return VerifyIDTokenRS256(s.keyPair, s.issuer(), tokenStr)
+}
+
+// checkUserAccess evaluates whether userID is permitted to access client.
+// When autoEnroll is true and the user qualifies via a pre-authorized email or
+// allowed domain, they are promoted into client_memberships.
+func (s *Service) checkUserAccess(ctx context.Context, client *clients.Client, userID uuid.UUID, autoEnroll bool) (bool, error) {
+	if client.AccessMode != clients.AccessModeRestricted {
+		return true, nil
+	}
+	if client.OwnerID == userID {
+		return true, nil
+	}
+
+	isMember, err := s.clientRepo.IsMember(ctx, client.ID, userID)
+	if err != nil {
+		return false, err
+	}
+	if isMember {
+		return true, nil
+	}
+
+	user, err := s.usersRepo.FindByID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	// Pre-authorized emails and domain allowlists require a verified email.
+	if !user.EmailVerified {
+		return false, nil
+	}
+
+	normalizedEmail := strings.ToLower(strings.TrimSpace(user.Email))
+	if invite, err := s.clientRepo.FindAllowedEmail(ctx, client.ID, normalizedEmail); err == nil && invite != nil {
+		if autoEnroll {
+			_, _ = s.clientRepo.AddMember(ctx, client.ID, userID, invite.Role)
+			_ = s.clientRepo.DeleteAllowedEmailByAddress(ctx, client.ID, normalizedEmail)
+		}
+		return true, nil
+	}
+
+	if domain := extractEmailDomain(normalizedEmail); domain != "" {
+		hasDomain, err := s.clientRepo.HasAllowedDomain(ctx, client.ID, domain)
+		if err == nil && hasDomain {
+			if autoEnroll {
+				_, _ = s.clientRepo.AddMember(ctx, client.ID, userID, "member")
+			}
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+func extractEmailDomain(email string) string {
+	at := strings.LastIndex(email, "@")
+	if at <= 0 || at == len(email)-1 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(email[at+1:]))
+}
+
+func buildErrorRedirectURL(redirectURI string, errCode string, errDesc string, state string) string {
+	parsed, err := url.Parse(redirectURI)
+	if err != nil {
+		return redirectURI
+	}
+	q := parsed.Query()
+	q.Set("error", errCode)
+	if errDesc != "" {
+		q.Set("error_description", errDesc)
+	}
+	if state != "" {
+		q.Set("state", state)
+	}
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
 }

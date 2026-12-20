@@ -65,7 +65,7 @@ func main() {
 	if err != nil {
 		log.Fatal("Unable to initialize auth service:", err)
 	}
-	clientsService := clients.NewService(clientsRepo, usersRepo, redisClient)
+	clientsService := clients.NewService(clientsRepo, usersRepo, redisClient, oidcRepo)
 	clientsHandler := clients.NewHandler(clientsService)
 	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo)
 	if err != nil {

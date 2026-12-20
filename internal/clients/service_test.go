@@ -68,3 +68,35 @@ func TestValidateAllowedOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateAccessMode(t *testing.T) {
+	if got, err := validateAccessMode(""); err != nil || got != AccessModeOpen {
+		t.Errorf("empty mode: got (%q, %v), want (%q, nil)", got, err, AccessModeOpen)
+	}
+	if got, err := validateAccessMode("OPEN"); err != nil || got != AccessModeOpen {
+		t.Errorf("OPEN mode: got (%q, %v), want (%q, nil)", got, err, AccessModeOpen)
+	}
+	if got, err := validateAccessMode("restricted"); err != nil || got != AccessModeRestricted {
+		t.Errorf("restricted mode: got (%q, %v), want (%q, nil)", got, err, AccessModeRestricted)
+	}
+	if _, err := validateAccessMode("private"); err == nil {
+		t.Errorf("expected invalid access_mode 'private' to fail")
+	}
+}
+
+func TestNormalizeDomains(t *testing.T) {
+	got, err := normalizeDomains([]string{"@DevClub.in", "devclub.in", "sub.example.com"})
+	if err != nil {
+		t.Fatalf("normalizeDomains failed: %v", err)
+	}
+	if len(got) != 2 || got[0] != "devclub.in" || got[1] != "sub.example.com" {
+		t.Errorf("unexpected normalized domains: %v", got)
+	}
+
+	invalid := []string{"", "localhost", "*.example.com", "https://example.com", "bad domain.com", "-bad.com"}
+	for _, d := range invalid {
+		if _, err := normalizeDomain(d); err == nil {
+			t.Errorf("expected domain %q to be rejected", d)
+		}
+	}
+}

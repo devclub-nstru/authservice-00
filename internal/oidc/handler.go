@@ -117,6 +117,9 @@ func (h *Handler) Authorize(c *gin.Context) {
 	case "redirect_login", "redirect_consent":
 		c.Redirect(http.StatusFound, result.RedirectURI)
 
+	case "redirect_error":
+		c.Redirect(http.StatusFound, buildErrorRedirectURL(result.RedirectURI, result.Error, result.ErrorDescription, result.State))
+
 	default:
 		httpx.RespondError(c, http.StatusInternalServerError, "server_error", "unknown authorize state", nil)
 	}
@@ -591,6 +594,8 @@ func (h *Handler) handleOAuth2SpecError(c *gin.Context, err error) {
 		respondOAuth2Error(c, http.StatusBadRequest, "invalid_grant", err.Error())
 	case ErrTokenInvalid, ErrSessionInactive:
 		respondOAuth2Error(c, http.StatusUnauthorized, "invalid_token", err.Error())
+	case ErrAccessDenied:
+		respondOAuth2Error(c, http.StatusForbidden, "access_denied", err.Error())
 	case ErrSigningKey:
 		respondOAuth2Error(c, http.StatusInternalServerError, "server_error", "OIDC signing not configured")
 	case ErrUnsupportedGrant:
@@ -626,6 +631,8 @@ func (h *Handler) handleOAuthError(c *gin.Context, err error) {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_grant", err.Error(), nil)
 	case ErrTokenInvalid, ErrSessionInactive:
 		httpx.RespondError(c, http.StatusUnauthorized, "invalid_token", err.Error(), nil)
+	case ErrAccessDenied:
+		httpx.RespondError(c, http.StatusForbidden, "access_denied", err.Error(), nil)
 	case ErrTransactionExpired, ErrTransactionConsumed, ErrTransactionInvalid:
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_transaction", err.Error(), nil)
 	case ErrSigningKey:

@@ -41,14 +41,14 @@ func (h *Handler) CreateClient(c *gin.Context) {
 		return
 	}
 
-	client, secret, uris, origins, err := h.service.Create(c.Request.Context(), ownerID, req)
+	client, secret, uris, postLogoutURIs, origins, domains, err := h.service.Create(c.Request.Context(), ownerID, req)
 	if err != nil {
 		h.handleError(c, err)
 		return
 	}
 
 	httpx.Respond(c, http.StatusCreated, CreateClientResponse{
-		Client:       mapClientResponse(client, uris, origins),
+		Client:       mapClientResponse(client, uris, postLogoutURIs, origins, domains),
 		ClientSecret: secret,
 	})
 }
@@ -75,7 +75,7 @@ func (h *Handler) ListClients(c *gin.Context) {
 
 	result := make([]ClientResponse, 0, len(clients))
 	for _, cl := range clients {
-		result = append(result, mapClientResponse(&cl, nil, nil))
+		result = append(result, mapClientResponse(&cl, nil, nil, nil, nil))
 	}
 	httpx.Respond(c, http.StatusOK, result)
 }
@@ -102,13 +102,13 @@ func (h *Handler) GetClient(c *gin.Context) {
 		return
 	}
 
-	client, uris, origins, err := h.service.Get(c.Request.Context(), id, ownerID)
+	client, uris, postLogoutURIs, origins, domains, err := h.service.Get(c.Request.Context(), id, ownerID)
 	if err != nil {
 		h.handleError(c, err)
 		return
 	}
 
-	httpx.Respond(c, http.StatusOK, mapClientResponse(client, uris, origins))
+	httpx.Respond(c, http.StatusOK, mapClientResponse(client, uris, postLogoutURIs, origins, domains))
 }
 
 // UpdateClient updates client metadata
@@ -243,6 +243,115 @@ func (h *Handler) ListMembers(c *gin.Context) {
 	httpx.Respond(c, http.StatusOK, members)
 }
 
+// AddMember adds an existing user or pre-authorizes an email for a client
+// @Summary      Add member or pre-authorize email
+// @Description  Grant a user access to a client by email (active if account exists, pending invite otherwise)
+// @Tags         clients
+// @Accept       json
+// @Produce      json
+// @Param        id path string true "Client UUID"
+// @Param        request body AddMemberRequest true "Member email and optional role"
+// @Success      201 {object} httpx.Response{data=AddMemberResponse}
+// @Failure      400 {object} httpx.Response{error=httpx.ErrorResponse}
+// @Failure      409 {object} httpx.Response{error=httpx.ErrorResponse}
+// @Router       /clients/{id}/members [post]
+func (h *Handler) AddMember(c *gin.Context) {
+	ownerID, err := getUserID(c)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
+		return
+	}
+
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid client id", nil)
+		return
+	}
+
+	var req AddMemberRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	resp, err := h.service.AddMember(c.Request.Context(), id, ownerID, req.Email, req.Role)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+
+	httpx.Respond(c, http.StatusCreated, resp)
+}
+
+// ListInvites lists pending pre-authorized emails for a client
+// @Summary      List pending invites
+// @Description  List pre-authorized emails awaiting user signup for a client
+// @Tags         clients
+// @Produce      json
+// @Param        id path string true "Client UUID"
+// @Success      200 {object} httpx.Response{data=[]PendingInvite}
+// @Router       /clients/{id}/invites [get]
+func (h *Handler) ListInvites(c *gin.Context) {
+	ownerID, err := getUserID(c)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
+		return
+	}
+
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid client id", nil)
+		return
+	}
+
+	invites, err := h.service.ListInvites(c.Request.Context(), id, ownerID)
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+	if invites == nil {
+		invites = []PendingInvite{}
+	}
+	httpx.Respond(c, http.StatusOK, invites)
+}
+
+// RemoveInvite revokes a pending pre-authorized email invite
+// @Summary      Remove pending invite
+// @Description  Revoke a pre-authorized email from a client
+// @Tags         clients
+// @Produce      json
+// @Param        id path string true "Client UUID"
+// @Param        inviteId path string true "Invite UUID"
+// @Success      200 {object} httpx.Response{data=map[string]bool}
+// @Failure      404 {object} httpx.Response{error=httpx.ErrorResponse}
+// @Router       /clients/{id}/invites/{inviteId} [delete]
+func (h *Handler) RemoveInvite(c *gin.Context) {
+	ownerID, err := getUserID(c)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_missing", "authentication required", nil)
+		return
+	}
+
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid client id", nil)
+		return
+	}
+
+	inviteID, err := uuid.Parse(c.Param("inviteId"))
+	if err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_id", "invalid invite id", nil)
+		return
+	}
+
+	if err := h.service.RemoveInvite(c.Request.Context(), id, ownerID, inviteID); err != nil {
+		h.handleError(c, err)
+		return
+	}
+
+	httpx.Respond(c, http.StatusOK, gin.H{"removed": true})
+}
+
 // RemoveMember removes a user from a client
 // @Summary      Remove member
 // @Description  Revoke a user's membership from a client
@@ -300,28 +409,45 @@ func (h *Handler) handleError(c *gin.Context, err error) {
 		httpx.RespondError(c, http.StatusNotFound, "user_not_found", err.Error(), nil)
 	case ErrAlreadyMember:
 		httpx.RespondError(c, http.StatusConflict, "already_member", err.Error(), nil)
+	case ErrInviteNotFound:
+		httpx.RespondError(c, http.StatusNotFound, "invite_not_found", err.Error(), nil)
+	case ErrInvalidAccessMode:
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_access_mode", err.Error(), nil)
 	default:
 		httpx.RespondError(c, http.StatusBadRequest, "client_error", err.Error(), nil)
 	}
 }
 
-func mapClientResponse(client *Client, uris []string, origins []string) ClientResponse {
+func mapClientResponse(client *Client, uris []string, postLogoutURIs []string, origins []string, domains []string) ClientResponse {
 	if uris == nil {
 		uris = []string{}
+	}
+	if postLogoutURIs == nil {
+		postLogoutURIs = []string{}
 	}
 	if origins == nil {
 		origins = []string{}
 	}
+	if domains == nil {
+		domains = []string{}
+	}
+	accessMode := client.AccessMode
+	if accessMode == "" {
+		accessMode = AccessModeOpen
+	}
 	return ClientResponse{
-		ID:                    client.ID.String(),
-		ClientID:              client.ClientID,
-		Name:                  client.Name,
-		AvatarURL:             client.AvatarURL,
-		RedirectURIs:          uris,
-		AllowedOrigins:        origins,
-		FrontChannelLogoutURI: client.FrontChannelLogoutURI,
-		BackChannelLogoutURI:  client.BackChannelLogoutURI,
-		CreatedAt:             client.CreatedAt,
-		UpdatedAt:             client.UpdatedAt,
+		ID:                     client.ID.String(),
+		ClientID:               client.ClientID,
+		Name:                   client.Name,
+		AvatarURL:              client.AvatarURL,
+		AccessMode:             accessMode,
+		RedirectURIs:           uris,
+		PostLogoutRedirectURIs: postLogoutURIs,
+		AllowedOrigins:         origins,
+		AllowedDomains:         domains,
+		FrontChannelLogoutURI:  client.FrontChannelLogoutURI,
+		BackChannelLogoutURI:   client.BackChannelLogoutURI,
+		CreatedAt:              client.CreatedAt,
+		UpdatedAt:              client.UpdatedAt,
 	}
 }

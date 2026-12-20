@@ -167,3 +167,25 @@ func TestBuildLogoutHTMLXSSAndNonce(t *testing.T) {
 		t.Errorf("expected CSP nonces on script and style tags")
 	}
 }
+
+func TestExtractEmailDomain(t *testing.T) {
+	if got := extractEmailDomain("Alice@DevClub.in"); got != "devclub.in" {
+		t.Errorf("got %q, want devclub.in", got)
+	}
+	if got := extractEmailDomain("invalid-email"); got != "" {
+		t.Errorf("got %q, want empty", got)
+	}
+	if got := extractEmailDomain("@example.com"); got != "" {
+		t.Errorf("got %q, want empty", got)
+	}
+}
+
+func TestBuildErrorRedirectURL(t *testing.T) {
+	got := buildErrorRedirectURL("https://app.example.com/cb?foo=bar", "access_denied", "no access", "st123")
+	if !strings.Contains(got, "foo=bar") ||
+		!strings.Contains(got, "error=access_denied") ||
+		!strings.Contains(got, "error_description=no+access") ||
+		!strings.Contains(got, "state=st123") {
+		t.Errorf("unexpected error redirect URL: %s", got)
+	}
+}

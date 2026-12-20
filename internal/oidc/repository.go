@@ -215,6 +215,14 @@ func (r *Repository) UpsertConsent(ctx context.Context, userID uuid.UUID, client
 	return &c, nil
 }
 
+func (r *Repository) DeleteConsent(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error {
+	_, err := r.db.Exec(ctx,
+		`DELETE FROM oidc_consents WHERE user_id = $1 AND client_id = $2`,
+		userID, clientPK,
+	)
+	return err
+}
+
 // Transaction operations
 
 func (r *Repository) CreateTransaction(ctx context.Context, tx OIDCAuthorizationTransaction) (*OIDCAuthorizationTransaction, error) {

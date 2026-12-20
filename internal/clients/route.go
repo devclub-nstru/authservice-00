@@ -17,5 +17,8 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, authMiddleware, rlUser, rlI
 	group.DELETE("/:id", handler.DeleteClient)
 
 	group.GET("/:id/users", handler.ListMembers)
+	group.POST("/:id/members", handler.AddMember)
 	group.DELETE("/:id/members/:userId", handler.RemoveMember)
+	group.GET("/:id/invites", handler.ListInvites)
+	group.DELETE("/:id/invites/:inviteId", handler.RemoveInvite)
 }

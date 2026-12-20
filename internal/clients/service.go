@@ -12,62 +12,90 @@ import (
 	"kael/internal/users"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 )
 
 var (
-	ErrClientNotFound = errors.New("client not found")
-	ErrNotOwner       = errors.New("not the client owner")
-	ErrNoRedirectURIs = errors.New("at least one redirect URI required")
-	ErrInvalidURI     = errors.New("invalid redirect URI")
-	ErrUserNotFound   = errors.New("user not found")
-	ErrAlreadyMember  = errors.New("user is already a member")
+	ErrClientNotFound    = errors.New("client not found")
+	ErrNotOwner          = errors.New("not the client owner")
+	ErrNoRedirectURIs    = errors.New("at least one redirect URI required")
+	ErrInvalidURI        = errors.New("invalid redirect URI")
+	ErrInvalidAccessMode = errors.New("access_mode must be 'open' or 'restricted'")
+	ErrInvalidDomain     = errors.New("invalid email domain")
+	ErrUserNotFound      = errors.New("user not found")
+	ErrAlreadyMember     = errors.New("user is already a member or already invited")
+	ErrInviteNotFound    = errors.New("invite not found")
 )
+
+type TokenAndConsentRevoker interface {
+	RevokeTokensByUserAndClient(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error
+	DeleteConsent(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error
+}
 
 type Service struct {
 	repo        *Repository
 	usersRepo   *users.Repository
 	redisClient *redis.Client
+	revoker     TokenAndConsentRevoker
 }
 
-func NewService(repo *Repository, usersRepo *users.Repository, redisClient *redis.Client) *Service {
-	return &Service{repo: repo, usersRepo: usersRepo, redisClient: redisClient}
+func NewService(repo *Repository, usersRepo *users.Repository, redisClient *redis.Client, revoker TokenAndConsentRevoker) *Service {
+	return &Service{
+		repo:        repo,
+		usersRepo:   usersRepo,
+		redisClient: redisClient,
+		revoker:     revoker,
+	}
 }
 
-func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClientRequest) (*Client, string, []string, []string, error) {
+func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClientRequest) (*Client, string, []string, []string, []string, []string, error) {
 	if len(req.RedirectURIs) == 0 {
-		return nil, "", nil, nil, ErrNoRedirectURIs
+		return nil, "", nil, nil, nil, nil, ErrNoRedirectURIs
+	}
+	accessMode, err := validateAccessMode(req.AccessMode)
+	if err != nil {
+		return nil, "", nil, nil, nil, nil, err
 	}
 	for _, uri := range req.RedirectURIs {
 		if err := validateRedirectURI(uri); err != nil {
-			return nil, "", nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, uri, err)
+			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, uri, err)
+		}
+	}
+	for _, uri := range req.PostLogoutRedirectURIs {
+		if err := validateRedirectURI(uri); err != nil {
+			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, uri, err)
 		}
 	}
 	for _, origin := range req.AllowedOrigins {
 		if err := validateAllowedOrigin(origin); err != nil {
-			return nil, "", nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, origin, err)
+			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, origin, err)
 		}
+	}
+	normalizedDomains, err := normalizeDomains(req.AllowedDomains)
+	if err != nil {
+		return nil, "", nil, nil, nil, nil, err
 	}
 	if req.FrontChannelLogoutURI != nil && *req.FrontChannelLogoutURI != "" {
 		if err := validateLogoutURI(*req.FrontChannelLogoutURI, false); err != nil {
-			return nil, "", nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.FrontChannelLogoutURI, err)
+			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.FrontChannelLogoutURI, err)
 		}
 	}
 	if req.BackChannelLogoutURI != nil && *req.BackChannelLogoutURI != "" {
 		if err := validateLogoutURI(*req.BackChannelLogoutURI, true); err != nil {
-			return nil, "", nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.BackChannelLogoutURI, err)
+			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.BackChannelLogoutURI, err)
 		}
 	}
 
 	clientIDSuffix, err := security.GenerateToken(24)
 	if err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, nil, nil, err
 	}
 	clientID := "kael_" + clientIDSuffix
 
 	rawSecret, err := security.GenerateToken(48)
 	if err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, nil, nil, err
 	}
 	clientSecret := "kaelsec_" + rawSecret
 	secretHash := security.HashToken(clientSecret)
@@ -78,38 +106,47 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 		ClientSecretHash:      secretHash,
 		Name:                  req.Name,
 		AvatarURL:             req.AvatarURL,
+		AccessMode:            accessMode,
 		FrontChannelLogoutURI: req.FrontChannelLogoutURI,
 		BackChannelLogoutURI:  req.BackChannelLogoutURI,
 	}
 
-	created, err := s.repo.Create(ctx, client, req.RedirectURIs, req.AllowedOrigins)
+	created, err := s.repo.Create(ctx, client, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains)
 	if err != nil {
-		return nil, "", nil, nil, err
+		return nil, "", nil, nil, nil, nil, err
 	}
 
 	// Invalidate CORS cache
 	s.redisClient.Del(ctx, "cors:allowed_origins")
 
-	return created, clientSecret, req.RedirectURIs, req.AllowedOrigins, nil
+	return created, clientSecret, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains, nil
 }
 
-func (s *Service) Get(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) (*Client, []string, []string, error) {
+func (s *Service) Get(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) (*Client, []string, []string, []string, []string, error) {
 	client, err := s.repo.FindByID(ctx, id)
 	if err != nil {
-		return nil, nil, nil, ErrClientNotFound
+		return nil, nil, nil, nil, nil, ErrClientNotFound
 	}
 	if client.OwnerID != ownerID {
-		return nil, nil, nil, ErrNotOwner
+		return nil, nil, nil, nil, nil, ErrNotOwner
 	}
 	uris, err := s.repo.ListRedirectURIs(ctx, client.ID)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
+	}
+	postLogoutURIs, err := s.repo.ListPostLogoutRedirectURIs(ctx, client.ID)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
 	}
 	origins, err := s.repo.ListAllowedOrigins(ctx, client.ID)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
-	return client, uris, origins, nil
+	domains, err := s.repo.ListAllowedDomains(ctx, client.ID)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	return client, uris, postLogoutURIs, origins, domains, nil
 }
 
 func (s *Service) List(ctx context.Context, ownerID uuid.UUID) ([]Client, error) {
@@ -135,11 +172,34 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, r
 			}
 		}
 	}
+	for _, uri := range req.PostLogoutRedirectURIs {
+		if err := validateRedirectURI(uri); err != nil {
+			return fmt.Errorf("%w: %s (%v)", ErrInvalidURI, uri, err)
+		}
+	}
 	for _, origin := range req.AllowedOrigins {
 		if err := validateAllowedOrigin(origin); err != nil {
 			return fmt.Errorf("%w: %s (%v)", ErrInvalidURI, origin, err)
 		}
 	}
+	var accessModePtr *string
+	if req.AccessMode != nil {
+		validated, err := validateAccessMode(*req.AccessMode)
+		if err != nil {
+			return err
+		}
+		accessModePtr = &validated
+	}
+
+	var normalizedDomains []string
+	if req.AllowedDomains != nil {
+		var err error
+		normalizedDomains, err = normalizeDomains(req.AllowedDomains)
+		if err != nil {
+			return err
+		}
+	}
+
 	if req.FrontChannelLogoutURI != nil && *req.FrontChannelLogoutURI != "" {
 		if err := validateLogoutURI(*req.FrontChannelLogoutURI, false); err != nil {
 			return fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.FrontChannelLogoutURI, err)
@@ -151,7 +211,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, r
 		}
 	}
 
-	err = s.repo.Update(ctx, id, req.Name, req.AvatarURL, req.RedirectURIs, req.AllowedOrigins, req.FrontChannelLogoutURI, req.BackChannelLogoutURI)
+	err = s.repo.Update(ctx, id, req.Name, req.AvatarURL, accessModePtr, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains, req.FrontChannelLogoutURI, req.BackChannelLogoutURI)
 	if err == nil {
 		// Invalidate CORS cache
 		s.redisClient.Del(ctx, "cors:allowed_origins")
@@ -197,7 +257,7 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID, ownerID uuid.UUID) e
 	return err
 }
 
-func (s *Service) AddMember(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, email string, role string) (*MemberProfile, error) {
+func (s *Service) AddMember(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, email string, role string) (*AddMemberResponse, error) {
 	client, err := s.repo.FindByID(ctx, clientPK)
 	if err != nil {
 		return nil, ErrClientNotFound
@@ -206,24 +266,75 @@ func (s *Service) AddMember(ctx context.Context, clientPK uuid.UUID, ownerID uui
 		return nil, ErrNotOwner
 	}
 
-	user, err := s.usersRepo.FindByEmail(ctx, email)
-	if err != nil {
-		return nil, ErrUserNotFound
+	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
+	if role == "" {
+		role = "member"
 	}
 
-	membership, err := s.repo.AddMember(ctx, clientPK, user.ID, role)
+	user, err := s.usersRepo.FindByEmail(ctx, normalizedEmail)
+	if err == nil {
+		membership, err := s.repo.AddMember(ctx, clientPK, user.ID, role)
+		if err != nil {
+			return nil, ErrAlreadyMember
+		}
+		// Clean up any stale pending invite for this email
+		_ = s.repo.DeleteAllowedEmailByAddress(ctx, clientPK, normalizedEmail)
+
+		return &AddMemberResponse{
+			Status: "active",
+			Member: &MemberProfile{
+				UserID:    user.ID,
+				Email:     user.Email,
+				Name:      user.Name,
+				AvatarURL: user.AvatarURL,
+				Role:      membership.Role,
+				JoinedAt:  membership.CreatedAt,
+			},
+		}, nil
+	}
+
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+
+	invite, err := s.repo.AddAllowedEmail(ctx, clientPK, normalizedEmail, role)
 	if err != nil {
 		return nil, ErrAlreadyMember
 	}
 
-	return &MemberProfile{
-		UserID:    user.ID,
-		Email:     user.Email,
-		Name:      user.Name,
-		AvatarURL: user.AvatarURL,
-		Role:      membership.Role,
-		JoinedAt:  membership.CreatedAt,
+	return &AddMemberResponse{
+		Status: "pending",
+		Invite: invite,
 	}, nil
+}
+
+func (s *Service) ListInvites(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID) ([]PendingInvite, error) {
+	client, err := s.repo.FindByID(ctx, clientPK)
+	if err != nil {
+		return nil, ErrClientNotFound
+	}
+	if client.OwnerID != ownerID {
+		return nil, ErrNotOwner
+	}
+	return s.repo.ListAllowedEmails(ctx, clientPK)
+}
+
+func (s *Service) RemoveInvite(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, inviteID uuid.UUID) error {
+	client, err := s.repo.FindByID(ctx, clientPK)
+	if err != nil {
+		return ErrClientNotFound
+	}
+	if client.OwnerID != ownerID {
+		return ErrNotOwner
+	}
+	removed, err := s.repo.RemoveAllowedEmail(ctx, clientPK, inviteID)
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return ErrInviteNotFound
+	}
+	return nil
 }
 
 func (s *Service) RemoveMember(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID, userID uuid.UUID) error {
@@ -234,7 +345,14 @@ func (s *Service) RemoveMember(ctx context.Context, clientPK uuid.UUID, ownerID 
 	if client.OwnerID != ownerID {
 		return ErrNotOwner
 	}
-	return s.repo.RemoveMember(ctx, clientPK, userID)
+	if err := s.repo.RemoveMember(ctx, clientPK, userID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		_ = s.revoker.RevokeTokensByUserAndClient(ctx, userID, clientPK)
+		_ = s.revoker.DeleteConsent(ctx, userID, clientPK)
+	}
+	return nil
 }
 
 func (s *Service) ListMembers(ctx context.Context, clientPK uuid.UUID, ownerID uuid.UUID) ([]MemberProfile, error) {
@@ -326,4 +444,58 @@ func validateAllowedOrigin(rawOrigin string) error {
 		return errors.New("origin must use https (or http for localhost)")
 	}
 	return nil
+}
+
+func validateAccessMode(mode string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		return AccessModeOpen, nil
+	}
+	if m != AccessModeOpen && m != AccessModeRestricted {
+		return "", ErrInvalidAccessMode
+	}
+	return m, nil
+}
+
+func normalizeDomain(raw string) (string, error) {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "@")
+	if d == "" || len(d) > 253 || strings.ContainsAny(d, " /\\:@?#*") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidDomain, raw)
+	}
+	labels := strings.Split(d, ".")
+	if len(labels) < 2 {
+		return "", fmt.Errorf("%w: %q", ErrInvalidDomain, raw)
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("%w: %q", ErrInvalidDomain, raw)
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return "", fmt.Errorf("%w: %q", ErrInvalidDomain, raw)
+			}
+		}
+	}
+	return d, nil
+}
+
+func normalizeDomains(raw []string) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		d, err := normalizeDomain(item)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[d]; !ok {
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }

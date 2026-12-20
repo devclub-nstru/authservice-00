@@ -62,6 +62,7 @@ type ClientConnectionStore interface {
 
 type OIDCTokenRevoker interface {
 	RevokeTokensByUserAndClient(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error
+	DeleteConsent(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error
 }
 
 type SingleLogoutHandler interface {
@@ -150,6 +151,9 @@ func (s *Service) DisconnectClient(ctx context.Context, userID uuid.UUID, client
 		return errors.New("client disconnect not configured")
 	}
 	if err := s.oidcTokens.RevokeTokensByUserAndClient(ctx, userID, clientID); err != nil {
+		return err
+	}
+	if err := s.oidcTokens.DeleteConsent(ctx, userID, clientID); err != nil {
 		return err
 	}
 	return s.clientConnections.RemoveMember(ctx, clientID, userID)
