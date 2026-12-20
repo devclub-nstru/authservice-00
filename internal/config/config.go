@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -72,6 +73,8 @@ type Config struct {
 	OIDCAccessTokenTTL  time.Duration
 	OIDCRefreshTokenTTL time.Duration
 	OIDCIssuer          string
+
+	TrustedProxies []string
 }
 
 func Load() (*Config, error) {
@@ -142,6 +145,8 @@ func Load() (*Config, error) {
 		OIDCAccessTokenTTL:  getDuration("OIDC_ACCESS_TOKEN_TTL", time.Hour),
 		OIDCRefreshTokenTTL: getDuration("OIDC_REFRESH_TOKEN_TTL", 30*24*time.Hour),
 		OIDCIssuer:          getString("OIDC_ISSUER", ""),
+
+		TrustedProxies: getStringSlice("TRUSTED_PROXIES"),
 	}
 
 	return cfg, nil
@@ -153,6 +158,21 @@ func getString(key, fallback string) string {
 		return fallback
 	}
 	return val
+}
+
+func getStringSlice(key string) []string {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return nil
+	}
+	parts := strings.Split(val, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func getInt32(key string, fallback int32) int32 {

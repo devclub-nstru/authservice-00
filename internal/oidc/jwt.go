@@ -27,7 +27,7 @@ type IDTokenClaims struct {
 	Iat           int64   `json:"iat"`
 	Nonce         string  `json:"nonce,omitempty"`
 	Email         string  `json:"email,omitempty"`
-	EmailVerified bool    `json:"email_verified,omitempty"`
+	EmailVerified *bool   `json:"email_verified,omitempty"`
 	Name          *string `json:"name,omitempty"`
 	Picture       *string `json:"picture,omitempty"`
 	Sid           string  `json:"sid,omitempty"`
@@ -124,20 +124,26 @@ func BuildJWKS(kp *RSAKeyPair) *JWKSDocument {
 	}
 }
 
-// BuildIDTokenClaims constructs the standard claim set for an ID token.
-func BuildIDTokenClaims(issuer string, userID uuid.UUID, clientID string, nonce *string, email string, emailVerified bool, name *string, avatarURL *string, sid string, ttl time.Duration) IDTokenClaims {
+// BuildIDTokenClaims constructs the standard claim set for an ID token,
+// including only profile/email claims permitted by the granted scopes.
+func BuildIDTokenClaims(issuer string, userID uuid.UUID, clientID string, nonce *string, scope string, email string, emailVerified bool, name *string, avatarURL *string, sid string, ttl time.Duration) IDTokenClaims {
 	now := time.Now()
 	claims := IDTokenClaims{
-		Iss:           issuer,
-		Sub:           userID.String(),
-		Aud:           clientID,
-		Exp:           now.Add(ttl).Unix(),
-		Iat:           now.Unix(),
-		Email:         email,
-		EmailVerified: emailVerified,
-		Name:          name,
-		Picture:       avatarURL,
-		Sid:           sid,
+		Iss: issuer,
+		Sub: userID.String(),
+		Aud: clientID,
+		Exp: now.Add(ttl).Unix(),
+		Iat: now.Unix(),
+		Sid: sid,
+	}
+	if hasScope(scope, "email") {
+		claims.Email = email
+		ev := emailVerified
+		claims.EmailVerified = &ev
+	}
+	if hasScope(scope, "profile") {
+		claims.Name = name
+		claims.Picture = avatarURL
 	}
 	if nonce != nil {
 		claims.Nonce = *nonce
@@ -145,14 +151,30 @@ func BuildIDTokenClaims(issuer string, userID uuid.UUID, clientID string, nonce 
 	return claims
 }
 
-// ParseIDTokenClaims parses an RS256 JWT and returns its claims without
-// verifying the signature (used internally when the key is already trusted).
-// For proper verification (e.g. in introspection) we verify via the public key.
-func VerifyIDTokenRS256(kp *RSAKeyPair, tokenStr string) (*IDTokenClaims, error) {
+// VerifyIDTokenRS256 verifies an RS256 ID token's header, signature, and issuer.
+// Expiration is intentionally not rejected here because OIDC RP-Initiated Logout
+// permits expired id_token_hint values.
+func VerifyIDTokenRS256(kp *RSAKeyPair, expectedIssuer string, tokenStr string) (*IDTokenClaims, error) {
 	parts, headerEncoded, claimsEncoded, sigEncoded, err := splitJWT(tokenStr)
 	_ = parts
 	if err != nil {
 		return nil, err
+	}
+
+	// Verify header alg and typ to prevent token confusion (at+jwt / logout+jwt)
+	headerJSON, err := base64.RawURLEncoding.DecodeString(headerEncoded)
+	if err != nil {
+		return nil, fmt.Errorf("invalid header encoding")
+	}
+	var hdr jwtHeader
+	if err := json.Unmarshal(headerJSON, &hdr); err != nil {
+		return nil, fmt.Errorf("invalid header JSON")
+	}
+	if hdr.Alg != "RS256" {
+		return nil, fmt.Errorf("unexpected alg %q", hdr.Alg)
+	}
+	if hdr.Typ != "JWT" {
+		return nil, fmt.Errorf("unexpected token typ %q", hdr.Typ)
 	}
 
 	// Verify signature
@@ -171,9 +193,20 @@ func VerifyIDTokenRS256(kp *RSAKeyPair, tokenStr string) (*IDTokenClaims, error)
 	if err != nil {
 		return nil, fmt.Errorf("invalid claims encoding")
 	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(claimsJSON, &rawMap); err != nil {
+		return nil, fmt.Errorf("invalid claims JSON")
+	}
+	if _, hasEvents := rawMap["events"]; hasEvents {
+		return nil, fmt.Errorf("logout token cannot be used as id token")
+	}
+
 	var claims IDTokenClaims
 	if err := json.Unmarshal(claimsJSON, &claims); err != nil {
 		return nil, fmt.Errorf("invalid claims JSON")
+	}
+	if expectedIssuer != "" && claims.Iss != expectedIssuer {
+		return nil, fmt.Errorf("invalid issuer")
 	}
 	return &claims, nil
 }
@@ -275,7 +308,7 @@ type AccessTokenClaims struct {
 }
 
 func SignAccessTokenRS256(kp *RSAKeyPair, claims AccessTokenClaims) (string, error) {
-	header := jwtHeader{Alg: "RS256", Typ: "JWT", Kid: kp.KeyID}
+	header := jwtHeader{Alg: "RS256", Typ: "at+jwt", Kid: kp.KeyID}
 
 	headerJSON, err := json.Marshal(header)
 	if err != nil {
@@ -310,7 +343,7 @@ type LogoutTokenClaims struct {
 }
 
 func SignLogoutTokenRS256(kp *RSAKeyPair, claims LogoutTokenClaims) (string, error) {
-	header := jwtHeader{Alg: "RS256", Typ: "JWT", Kid: kp.KeyID}
+	header := jwtHeader{Alg: "RS256", Typ: "logout+jwt", Kid: kp.KeyID}
 
 	headerJSON, err := json.Marshal(header)
 	if err != nil {

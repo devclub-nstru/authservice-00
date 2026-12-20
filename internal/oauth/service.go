@@ -45,11 +45,12 @@ type Service struct {
 }
 
 type CallbackResult struct {
-	User      *users.User
-	Mode      string
-	DeviceID  string
-	IPAddress string
-	UserAgent string
+	User          *users.User
+	Mode          string
+	DeviceID      string
+	IPAddress     string
+	UserAgent     string
+	TransactionID string
 }
 
 func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repository, redisClient *redis.Client) *Service {
@@ -62,7 +63,7 @@ func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repositor
 	}
 }
 
-func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, ipAddress string, userAgent string) (string, error) {
+func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, ipAddress string, userAgent string, txID string) (string, error) {
 	state, err := security.GenerateToken(16)
 	if err != nil {
 		return "", err
@@ -79,6 +80,9 @@ func (s *Service) StartAuth(provider string, mode string, userID *uuid.UUID, ipA
 	}
 	if userID != nil {
 		payload["user_id"] = userID.String()
+	}
+	if txID != "" {
+		payload["tx"] = txID
 	}
 
 	encoded, err := json.Marshal(payload)
@@ -153,11 +157,12 @@ func (s *Service) HandleCallback(ctx context.Context, provider string, code stri
 	}
 	_ = created
 	return &CallbackResult{
-		User:      user,
-		Mode:      ModeLogin,
-		DeviceID:  statePayload["device_id"],
-		IPAddress: statePayload["ip_address"],
-		UserAgent: statePayload["user_agent"],
+		User:          user,
+		Mode:          ModeLogin,
+		DeviceID:      statePayload["device_id"],
+		IPAddress:     statePayload["ip_address"],
+		UserAgent:     statePayload["user_agent"],
+		TransactionID: statePayload["tx"],
 	}, nil
 }
 

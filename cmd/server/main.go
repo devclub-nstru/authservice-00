@@ -86,6 +86,10 @@ func main() {
 	}
 
 	r := gin.Default()
+	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatal("Failed to configure trusted proxies:", err)
+	}
+	middleware.SetRateLimitRedis(redisClient)
 	r.Use(middleware.SecurityHeaders())
 	r.Use(middleware.CORS(cfg, redisClient, pool))
 	health.RegisterRoutes(r, pool)

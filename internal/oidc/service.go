@@ -3,9 +3,11 @@ package oidc
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -28,6 +30,7 @@ var (
 	ErrCodeExpired         = errors.New("authorization code expired or consumed")
 	ErrCodeInvalid         = errors.New("invalid authorization code")
 	ErrPKCEFailed          = errors.New("PKCE verification failed")
+	ErrInvalidPKCEMethod   = errors.New("unsupported code_challenge_method; only S256 is supported")
 	ErrClientSecretInvalid = errors.New("invalid client_secret")
 	ErrTokenInvalid        = errors.New("invalid or expired token")
 	ErrSessionInactive     = errors.New("linked platform session is no longer active")
@@ -140,6 +143,14 @@ func (s *Service) Authorize(ctx context.Context, params AuthorizeParams, userID 
 			return nil, ErrInvalidRedirectURI
 		}
 
+		if params.CodeChallenge != "" {
+			if params.CodeChallengeMethod != "S256" {
+				return nil, ErrInvalidPKCEMethod
+			}
+		} else if params.CodeChallengeMethod != "" {
+			return nil, ErrInvalidPKCEMethod
+		}
+
 		scope := params.Scope
 		if scope == "" {
 			scope = "openid profile email"
@@ -202,6 +213,14 @@ func (s *Service) Authorize(ctx context.Context, params AuthorizeParams, userID 
 
 	// If user already approved all requested scopes -> immediate authorize
 	if hasConsent {
+		claimed, err := s.repo.UpdateTransactionStatusIfPending(ctx, tx.ID, "approved")
+		if err != nil {
+			return nil, err
+		}
+		if !claimed {
+			return nil, ErrTransactionConsumed
+		}
+
 		rawCode, err := security.GenerateToken(32)
 		if err != nil {
 			return nil, err
@@ -225,8 +244,6 @@ func (s *Service) Authorize(ctx context.Context, params AuthorizeParams, userID 
 		if _, err := s.repo.CreateAuthCode(ctx, authCode); err != nil {
 			return nil, err
 		}
-
-		_ = s.repo.UpdateTransactionStatus(ctx, tx.ID, "approved")
 
 		isMember, err := s.clientRepo.IsMember(ctx, client.ID, userID)
 		if err == nil && !isMember {
@@ -365,7 +382,13 @@ func (s *Service) SubmitConsent(ctx context.Context, req ConsentSubmitRequest, u
 	}
 
 	if req.Decision == "deny" {
-		_ = s.repo.UpdateTransactionStatus(ctx, tx.ID, "denied")
+		claimed, err := s.repo.UpdateTransactionStatusIfPending(ctx, tx.ID, "denied")
+		if err != nil {
+			return nil, err
+		}
+		if !claimed {
+			return nil, ErrTransactionConsumed
+		}
 
 		redirectURL, err := url.Parse(tx.RedirectURI)
 		if err != nil {
@@ -386,6 +409,14 @@ func (s *Service) SubmitConsent(ctx context.Context, req ConsentSubmitRequest, u
 
 	if req.Decision != "allow" {
 		return nil, errors.New("invalid decision value")
+	}
+
+	claimed, err := s.repo.UpdateTransactionStatusIfPending(ctx, tx.ID, "approved")
+	if err != nil {
+		return nil, err
+	}
+	if !claimed {
+		return nil, ErrTransactionConsumed
 	}
 
 	// 1. Merge existing scopes with new requested scopes
@@ -433,8 +464,6 @@ func (s *Service) SubmitConsent(ctx context.Context, req ConsentSubmitRequest, u
 		return nil, err
 	}
 
-	_ = s.repo.UpdateTransactionStatus(ctx, tx.ID, "approved")
-
 	redirectURL, err := url.Parse(tx.RedirectURI)
 	if err != nil {
 		return nil, ErrInvalidRedirectURI
@@ -452,10 +481,35 @@ func (s *Service) SubmitConsent(ctx context.Context, req ConsentSubmitRequest, u
 	}, nil
 }
 
-func (s *Service) ExchangeCode(ctx context.Context, req TokenRequest) (*TokenResponse, error) {
-	client, err := s.clientRepo.FindByClientID(ctx, req.ClientID)
+func (s *Service) issuer() string {
+	if s.cfg.OIDCIssuer != "" {
+		return s.cfg.OIDCIssuer
+	}
+	return s.cfg.APIBaseURL
+}
+
+func (s *Service) authenticateClient(ctx context.Context, clientID string, clientSecret string) (*clients.Client, error) {
+	if clientID == "" {
+		return nil, ErrInvalidClient
+	}
+	client, err := s.clientRepo.FindByClientID(ctx, clientID)
 	if err != nil {
 		return nil, ErrInvalidClient
+	}
+	if clientSecret == "" {
+		return nil, ErrClientSecretInvalid
+	}
+	secretHash := security.HashToken(clientSecret)
+	if subtle.ConstantTimeCompare([]byte(secretHash), []byte(client.ClientSecretHash)) != 1 {
+		return nil, ErrClientSecretInvalid
+	}
+	return client, nil
+}
+
+func (s *Service) ExchangeCode(ctx context.Context, req TokenRequest) (*TokenResponse, error) {
+	client, err := s.authenticateClient(ctx, req.ClientID, req.ClientSecret)
+	if err != nil {
+		return nil, err
 	}
 
 	codeHash := security.HashToken(req.Code)
@@ -476,14 +530,6 @@ func (s *Service) ExchangeCode(ctx context.Context, req TokenRequest) (*TokenRes
 		return nil, ErrInvalidRedirectURI
 	}
 
-	if req.ClientSecret == "" {
-		return nil, ErrClientSecretInvalid
-	}
-	secretHash := security.HashToken(req.ClientSecret)
-	if secretHash != client.ClientSecretHash {
-		return nil, ErrClientSecretInvalid
-	}
-
 	if authCode.CodeChallenge != nil && *authCode.CodeChallenge != "" {
 		if req.CodeVerifier == "" {
 			return nil, ErrPKCEFailed
@@ -498,25 +544,21 @@ func (s *Service) ExchangeCode(ctx context.Context, req TokenRequest) (*TokenRes
 		return nil, ErrSessionInactive
 	}
 
-	if err := s.repo.ConsumeAuthCode(ctx, authCode.ID); err != nil {
+	consumed, err := s.repo.ConsumeAuthCode(ctx, authCode.ID)
+	if err != nil {
 		return nil, err
+	}
+	if !consumed {
+		return nil, ErrCodeExpired
 	}
 
 	return s.issueTokens(ctx, client, authCode.UserID, authCode.SessionID, authCode.Scope, authCode.Nonce)
 }
 
 func (s *Service) RefreshTokens(ctx context.Context, req TokenRequest) (*TokenResponse, error) {
-	client, err := s.clientRepo.FindByClientID(ctx, req.ClientID)
+	client, err := s.authenticateClient(ctx, req.ClientID, req.ClientSecret)
 	if err != nil {
-		return nil, ErrInvalidClient
-	}
-
-	if req.ClientSecret == "" {
-		return nil, ErrClientSecretInvalid
-	}
-	secretHash := security.HashToken(req.ClientSecret)
-	if secretHash != client.ClientSecretHash {
-		return nil, ErrClientSecretInvalid
+		return nil, err
 	}
 
 	refreshHash := security.HashToken(req.RefreshToken)
@@ -535,13 +577,17 @@ func (s *Service) RefreshTokens(ctx context.Context, req TokenRequest) (*TokenRe
 		return nil, ErrTokenInvalid
 	}
 
-	active, err := s.repo.IsSessionActive(ctx, token.SessionID)
+	active, err := s.repo.IsSessionNotRevoked(ctx, token.SessionID)
 	if err != nil || !active {
 		return nil, ErrSessionInactive
 	}
 
-	if err := s.repo.RevokeToken(ctx, token.ID); err != nil {
+	revoked, err := s.repo.RevokeToken(ctx, token.ID)
+	if err != nil {
 		return nil, err
+	}
+	if !revoked {
+		return nil, ErrTokenInvalid
 	}
 
 	return s.issueTokens(ctx, client, token.UserID, token.SessionID, token.Scope, nil)
@@ -558,7 +604,7 @@ func (s *Service) UserInfo(ctx context.Context, accessToken string) (*UserInfoRe
 		return nil, ErrTokenInvalid
 	}
 
-	active, err := s.repo.IsSessionActive(ctx, token.SessionID)
+	active, err := s.repo.IsSessionNotRevoked(ctx, token.SessionID)
 	if err != nil || !active {
 		return nil, ErrSessionInactive
 	}
@@ -568,22 +614,38 @@ func (s *Service) UserInfo(ctx context.Context, accessToken string) (*UserInfoRe
 		return nil, err
 	}
 
-	return &UserInfoResponse{
-		Sub:           user.ID.String(),
-		Email:         user.Email,
-		EmailVerified: user.EmailVerified,
-		Name:          user.Name,
-		Picture:       user.AvatarURL,
-	}, nil
+	resp := &UserInfoResponse{
+		Sub: user.ID.String(),
+	}
+	if hasScope(token.Scope, "email") {
+		resp.Email = user.Email
+		ev := user.EmailVerified
+		resp.EmailVerified = &ev
+	}
+	if hasScope(token.Scope, "profile") {
+		resp.Name = user.Name
+		resp.Picture = user.AvatarURL
+	}
+	return resp, nil
 }
 
-func (s *Service) Revoke(ctx context.Context, rawToken string) error {
+func (s *Service) Revoke(ctx context.Context, clientID string, clientSecret string, rawToken string) error {
+	client, err := s.authenticateClient(ctx, clientID, clientSecret)
+	if err != nil {
+		return err
+	}
+
 	tokenHash := security.HashToken(rawToken)
 
-	if err := s.repo.RevokeTokenByAccessHash(ctx, tokenHash); err == nil {
+	revoked, err := s.repo.RevokeTokenByAccessHashForClient(ctx, tokenHash, client.ID)
+	if err != nil {
+		return err
+	}
+	if revoked {
 		return nil
 	}
-	return s.repo.RevokeTokenByRefreshHash(ctx, tokenHash)
+	_, err = s.repo.RevokeTokenByRefreshHashForClient(ctx, tokenHash, client.ID)
+	return err
 }
 
 func (s *Service) Logout(ctx context.Context, accessToken string) error {
@@ -599,27 +661,31 @@ func (s *Service) JWKS() *JWKSDocument {
 	return BuildJWKS(s.keyPair)
 }
 
-func (s *Service) Introspect(ctx context.Context, rawToken string) *IntrospectResponse {
+func (s *Service) Introspect(ctx context.Context, clientID string, clientSecret string, rawToken string) (*IntrospectResponse, error) {
+	client, err := s.authenticateClient(ctx, clientID, clientSecret)
+	if err != nil {
+		return nil, err
+	}
+
 	inactive := &IntrospectResponse{Active: false}
 
 	tokenHash := security.HashToken(rawToken)
 	token, err := s.repo.FindTokenByAccessHash(ctx, tokenHash)
 	if err != nil {
-		return inactive
+		return inactive, nil
+	}
+
+	if token.ClientPK != client.ID {
+		return inactive, nil
 	}
 
 	if token.RevokedAt != nil || time.Now().After(token.AccessExpiresAt) {
-		return inactive
+		return inactive, nil
 	}
 
-	active, err := s.repo.IsSessionActive(ctx, token.SessionID)
+	active, err := s.repo.IsSessionNotRevoked(ctx, token.SessionID)
 	if err != nil || !active {
-		return inactive
-	}
-
-	client, err := s.clientRepo.FindByID(ctx, token.ClientPK)
-	if err != nil {
-		return inactive
+		return inactive, nil
 	}
 
 	return &IntrospectResponse{
@@ -630,14 +696,11 @@ func (s *Service) Introspect(ctx context.Context, rawToken string) *IntrospectRe
 		Exp:       token.AccessExpiresAt.Unix(),
 		Iat:       token.CreatedAt.Unix(),
 		TokenType: "Bearer",
-	}
+	}, nil
 }
 
 func (s *Service) Discovery() *DiscoveryDocument {
-	issuer := s.cfg.OIDCIssuer
-	if issuer == "" {
-		issuer = s.cfg.APIBaseURL
-	}
+	issuer := s.issuer()
 
 	return &DiscoveryDocument{
 		Issuer:                             issuer,
@@ -652,7 +715,7 @@ func (s *Service) Discovery() *DiscoveryDocument {
 		SubjectTypesSupported:              []string{"public"},
 		IDTokenSigningAlgValuesSupported:   []string{"RS256"},
 		ScopesSupported:                    []string{"openid", "profile", "email"},
-		TokenEndpointAuthMethodsSupported:  []string{"client_secret_post"},
+		TokenEndpointAuthMethodsSupported:  []string{"client_secret_basic", "client_secret_post"},
 		CodeChallengeMethodsSupported:      []string{"S256"},
 		GrantTypesSupported:                []string{"authorization_code", "refresh_token"},
 		FrontchannelLogoutSupported:        true,
@@ -672,10 +735,7 @@ func (s *Service) issueTokens(ctx context.Context, client *clients.Client, userI
 	accessExpiry := time.Now().Add(s.cfg.OIDCAccessTokenTTL)
 	refreshExpiry := time.Now().Add(s.cfg.OIDCRefreshTokenTTL)
 
-	issuer := s.cfg.OIDCIssuer
-	if issuer == "" {
-		issuer = s.cfg.APIBaseURL
-	}
+	issuer := s.issuer()
 
 	// Generate signed JWT Access Token
 	jti := uuid.New().String()
@@ -712,27 +772,31 @@ func (s *Service) issueTokens(ctx context.Context, client *clients.Client, userI
 		return nil, err
 	}
 
-	user, err := s.usersRepo.FindByID(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
+	var idToken string
+	if hasScope(scope, "openid") {
+		user, err := s.usersRepo.FindByID(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
 
-	claims := BuildIDTokenClaims(
-		issuer, userID, client.ClientID, nonce,
-		user.Email, user.EmailVerified, user.Name, user.AvatarURL,
-		sessionID.String(),
-		s.cfg.OIDCAccessTokenTTL,
-	)
+		claims := BuildIDTokenClaims(
+			issuer, userID, client.ClientID, nonce, scope,
+			user.Email, user.EmailVerified, user.Name, user.AvatarURL,
+			sessionID.String(),
+			s.cfg.OIDCAccessTokenTTL,
+		)
 
-	idToken, err := SignIDTokenRS256(s.keyPair, claims)
-	if err != nil {
-		return nil, err
+		idToken, err = SignIDTokenRS256(s.keyPair, claims)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return &TokenResponse{
 		AccessToken:  rawAccess,
 		TokenType:    "Bearer",
 		ExpiresIn:    int(s.cfg.OIDCAccessTokenTTL.Seconds()),
+		Scope:        scope,
 		IDToken:      idToken,
 		RefreshToken: rawRefresh,
 	}, nil
@@ -773,6 +837,15 @@ func parseScopes(scopeStr string) []string {
 		}
 	}
 	return result
+}
+
+func hasScope(scopeStr string, target string) bool {
+	for _, sc := range strings.Fields(scopeStr) {
+		if sc == target {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeScopes(existing string, requested string) string {
@@ -937,7 +1010,7 @@ func (s *Service) triggerBackChannelLogout(ctx context.Context, clientID string,
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-		client := &http.Client{Timeout: 5 * time.Second}
+		client := newSSRFSafeHTTPClient(5 * time.Second)
 		resp, err := client.Do(req)
 		if err != nil {
 			return
@@ -946,16 +1019,61 @@ func (s *Service) triggerBackChannelLogout(ctx context.Context, clientID string,
 	}()
 }
 
-func (s *Service) ValidatePostLogoutRedirectURI(ctx context.Context, uri string) bool {
-	u, err := url.ParseRequestURI(uri)
-	if err != nil {
+func isRestrictedIP(ip net.IP) bool {
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: timeout}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("failed to resolve host: %w", err)
+			}
+			for _, ipAddr := range ips {
+				if isRestrictedIP(ipAddr.IP) {
+					return nil, fmt.Errorf("refusing connection to restricted IP %s", ipAddr.IP.String())
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func (s *Service) ValidatePostLogoutRedirectURI(ctx context.Context, clientID string, uri string) bool {
+	if clientID == "" || uri == "" {
 		return false
 	}
-	_ = u
+	if _, err := url.ParseRequestURI(uri); err != nil {
+		return false
+	}
 
-	query := `SELECT EXISTS(SELECT 1 FROM client_redirect_uris WHERE uri = $1)`
+	query := `
+		SELECT EXISTS(
+			SELECT 1
+			FROM client_redirect_uris r
+			JOIN clients c ON c.id = r.client_id
+			WHERE c.client_id = $1 AND r.uri = $2
+		)`
 	var exists bool
-	err = s.repo.db.QueryRow(ctx, query, uri).Scan(&exists)
+	err := s.repo.db.QueryRow(ctx, query, clientID, uri).Scan(&exists)
 	if err != nil {
 		return false
 	}
@@ -963,5 +1081,5 @@ func (s *Service) ValidatePostLogoutRedirectURI(ctx context.Context, uri string)
 }
 
 func (s *Service) VerifyIDToken(tokenStr string) (*IDTokenClaims, error) {
-	return VerifyIDTokenRS256(s.keyPair, tokenStr)
+	return VerifyIDTokenRS256(s.keyPair, s.issuer(), tokenStr)
 }

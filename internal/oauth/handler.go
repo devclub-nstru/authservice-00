@@ -116,8 +116,9 @@ func (h *Handler) startLink(c *gin.Context, provider string) {
 func (h *Handler) start(c *gin.Context, provider string, mode string, userID *uuid.UUID) {
 	ipAddress := c.ClientIP()
 	userAgent := c.GetHeader("User-Agent")
+	txID := c.Query("tx")
 
-	url, err := h.svc.StartAuth(provider, mode, userID, ipAddress, userAgent)
+	url, err := h.svc.StartAuth(provider, mode, userID, ipAddress, userAgent, txID)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "oauth_start_failed", err.Error(), nil)
 		return
@@ -164,10 +165,19 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 		auth.SetSessionCookie(c, h.cfg, loginResult.SessionToken, loginResult.DeviceID, loginResult.SessionExpiry)
 	}
 
+	// If this social login was initiated as part of an OIDC authorization transaction
+	// and no MFA step is required, resume /oidc/authorize directly.
+	if result.TransactionID != "" && !loginResult.MFARequired && redirect {
+		resumeURL := h.cfg.APIBaseURL + "/oidc/authorize?tx=" + url.QueryEscape(result.TransactionID)
+		c.Redirect(http.StatusFound, resumeURL)
+		return
+	}
+
 	payload := gin.H{
 		"mfa_required": loginResult.MFARequired,
 		"mfa_token":    loginResult.MFAToken,
 		"mfa_methods":  loginResult.MFAMethods,
+		"tx":           result.TransactionID,
 	}
 
 	if redirect {
@@ -213,6 +223,9 @@ func (h *Handler) renderCallback(c *gin.Context, redirect bool, errCode string, 
 			}
 			if methods, ok := data["mfa_methods"].([]string); ok && len(methods) > 0 {
 				query.Set("mfa_methods", strings.Join(methods, ","))
+			}
+			if v, ok := data["tx"].(string); ok && v != "" {
+				query.Set("tx", v)
 			}
 		}
 	}

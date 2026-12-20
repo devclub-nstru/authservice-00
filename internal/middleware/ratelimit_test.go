@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,4 +134,40 @@ func TestExtractUserRateLimiter(t *testing.T) {
 
 	if w1.Code != http.StatusOK { t.Errorf("req1: expected 200, got %d", w1.Code) }
 	if w2.Code != http.StatusTooManyRequests { t.Errorf("req2: expected 429, got %d", w2.Code) }
+}
+
+func TestExtractClientIDFormAndQuery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	r := gin.New()
+	r.POST("/oidc/token",
+		middleware.RateLimit("oidc_token_client", 1, time.Second, middleware.ExtractClientID()),
+		func(c *gin.Context) {
+			// Ensure downstream handler can still read the form body
+			if c.PostForm("client_id") == "" {
+				c.String(http.StatusBadRequest, "missing form")
+				return
+			}
+			c.String(http.StatusOK, "OK")
+		})
+
+	form := url.Values{"client_id": {"kael_test_client"}, "grant_type": {"authorization_code"}}
+	req1 := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	req1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req1.RemoteAddr = "1.1.1.1:1234"
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("req1: expected 200, got %d", w1.Code)
+	}
+
+	// Same client_id from a different IP should be rate-limited by client_id
+	req2 := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req2.RemoteAddr = "2.2.2.2:1234"
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusTooManyRequests {
+		t.Fatalf("req2: expected 429, got %d", w2.Code)
+	}
 }

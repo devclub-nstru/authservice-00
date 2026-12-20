@@ -48,12 +48,15 @@ func (r *Repository) FindAuthCodeByHash(ctx context.Context, codeHash string) (*
 	return scanAuthCode(r.db.QueryRow(ctx, query, codeHash))
 }
 
-func (r *Repository) ConsumeAuthCode(ctx context.Context, id uuid.UUID) error {
-	_, err := r.db.Exec(ctx,
-		`UPDATE oidc_authorization_codes SET consumed_at = $2 WHERE id = $1`,
+func (r *Repository) ConsumeAuthCode(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE oidc_authorization_codes SET consumed_at = $2 WHERE id = $1 AND consumed_at IS NULL`,
 		id, time.Now(),
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // Token operations
@@ -89,28 +92,37 @@ func (r *Repository) FindTokenByRefreshHash(ctx context.Context, hash string) (*
 	return scanOIDCToken(r.db.QueryRow(ctx, query, hash))
 }
 
-func (r *Repository) RevokeToken(ctx context.Context, id uuid.UUID) error {
-	_, err := r.db.Exec(ctx,
-		`UPDATE oidc_tokens SET revoked_at = $2 WHERE id = $1`,
+func (r *Repository) RevokeToken(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE oidc_tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`,
 		id, time.Now(),
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
-func (r *Repository) RevokeTokenByAccessHash(ctx context.Context, hash string) error {
-	_, err := r.db.Exec(ctx,
-		`UPDATE oidc_tokens SET revoked_at = $2 WHERE access_token_hash = $1 AND revoked_at IS NULL`,
-		hash, time.Now(),
+func (r *Repository) RevokeTokenByAccessHashForClient(ctx context.Context, hash string, clientPK uuid.UUID) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE oidc_tokens SET revoked_at = $3 WHERE access_token_hash = $1 AND client_id = $2 AND revoked_at IS NULL`,
+		hash, clientPK, time.Now(),
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
-func (r *Repository) RevokeTokenByRefreshHash(ctx context.Context, hash string) error {
-	_, err := r.db.Exec(ctx,
-		`UPDATE oidc_tokens SET revoked_at = $2 WHERE refresh_token_hash = $1 AND revoked_at IS NULL`,
-		hash, time.Now(),
+func (r *Repository) RevokeTokenByRefreshHashForClient(ctx context.Context, hash string, clientPK uuid.UUID) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE oidc_tokens SET revoked_at = $3 WHERE refresh_token_hash = $1 AND client_id = $2 AND revoked_at IS NULL`,
+		hash, clientPK, time.Now(),
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func (r *Repository) RevokeTokensByUserAndClient(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error {
@@ -121,7 +133,8 @@ func (r *Repository) RevokeTokensByUserAndClient(ctx context.Context, userID uui
 	return err
 }
 
-// Session validation helper: checks if the linked platform session is still active
+// IsSessionActive checks if the linked platform session is active and unexpired
+// (used during initial authorization code exchange).
 func (r *Repository) IsSessionActive(ctx context.Context, sessionID uuid.UUID) (bool, error) {
 	var isActive bool
 	var revokedAt *time.Time
@@ -136,6 +149,28 @@ func (r *Repository) IsSessionActive(ctx context.Context, sessionID uuid.UUID) (
 	}
 
 	if !isActive || revokedAt != nil || time.Now().After(expiresAt) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// IsSessionNotRevoked checks that the linked platform session has not been explicitly
+// revoked (used for refresh tokens, userinfo, and introspection so long-lived refresh
+// tokens are not prematurely invalidated by a shorter platform cookie TTL, while still
+// honoring explicit logout / Single Logout immediately).
+func (r *Repository) IsSessionNotRevoked(ctx context.Context, sessionID uuid.UUID) (bool, error) {
+	var isActive bool
+	var revokedAt *time.Time
+
+	err := r.db.QueryRow(ctx,
+		`SELECT is_active, revoked_at FROM sessions WHERE id = $1`,
+		sessionID,
+	).Scan(&isActive, &revokedAt)
+	if err != nil {
+		return false, err
+	}
+
+	if !isActive || revokedAt != nil {
 		return false, nil
 	}
 	return true, nil
@@ -226,6 +261,17 @@ func (r *Repository) UpdateTransactionStatus(ctx context.Context, id uuid.UUID, 
 		id, status,
 	)
 	return err
+}
+
+func (r *Repository) UpdateTransactionStatusIfPending(ctx context.Context, id uuid.UUID, status string) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE oidc_authorization_transactions SET status = $2 WHERE id = $1 AND status = 'pending'`,
+		id, status,
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func scanAuthCode(row pgx.Row) (*AuthorizationCode, error) {

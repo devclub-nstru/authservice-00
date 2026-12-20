@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"net/http"
 
 	"kael/internal/clients"
@@ -41,7 +42,7 @@ func RequireClientCredentials(clientsRepo *clients.Repository) gin.HandlerFunc {
 		}
 
 		secretHash := security.HashToken(clientSecret)
-		if secretHash != client.ClientSecretHash {
+		if subtle.ConstantTimeCompare([]byte(secretHash), []byte(client.ClientSecretHash)) != 1 {
 			httpx.RespondError(c, http.StatusUnauthorized, "invalid_client", "invalid client credentials", nil)
 			c.Abort()
 			return

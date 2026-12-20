@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"kael/internal/config"
@@ -10,6 +11,23 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
+
+// isClientCORSEndpoint returns true only for OIDC/discovery endpoints that
+// third-party client origins are permitted to call from a browser.
+// First-party endpoints (/auth/*, /clients/*, /sessions/*, /mfa/*, /oidc/consent*)
+// remain strictly restricted to cfg.FrontendBaseURL.
+func isClientCORSEndpoint(path string) bool {
+	if strings.HasPrefix(path, "/.well-known/") {
+		return true
+	}
+	if strings.HasPrefix(path, "/oidc/") {
+		if strings.HasPrefix(path, "/oidc/consent") {
+			return false
+		}
+		return true
+	}
+	return false
+}
 
 // CORS is a middleware function that adds CORS headers to the response
 func CORS(cfg *config.Config, redisClient *redis.Client, db *pgxpool.Pool) gin.HandlerFunc {
@@ -21,7 +39,7 @@ func CORS(cfg *config.Config, redisClient *redis.Client, db *pgxpool.Pool) gin.H
 			allowed = true
 		} else if origin == cfg.FrontendBaseURL {
 			allowed = true
-		} else {
+		} else if isClientCORSEndpoint(c.Request.URL.Path) {
 			ctx := c.Request.Context()
 			isMember, err := redisClient.SIsMember(ctx, "cors:allowed_origins", origin).Result()
 			if err == nil && isMember {
@@ -62,13 +80,14 @@ func CORS(cfg *config.Config, redisClient *redis.Client, db *pgxpool.Pool) gin.H
 			}
 		}
 
+		c.Writer.Header().Add("Vary", "Origin")
 		if origin != "" && allowed {
 			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
-		} else if origin == "" {
-			c.Writer.Header().Set("Access-Control-Allow-Origin", cfg.FrontendBaseURL)
+			if origin == cfg.FrontendBaseURL {
+				c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+			}
 		}
 
-		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, X-Device-Id")
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, PATCH, DELETE")
 

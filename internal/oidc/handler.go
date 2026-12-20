@@ -2,12 +2,14 @@ package oidc
 
 import (
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"kael/internal/config"
 	"kael/internal/httpx"
+	"kael/internal/security"
 	"kael/internal/sessions"
 
 	"github.com/gin-gonic/gin"
@@ -67,7 +69,15 @@ func (h *Handler) Authorize(c *gin.Context) {
 		CodeChallengeMethod: c.Query("code_challenge_method"),
 	}
 
-	userID, sessionID, _ := h.resolveSession(c)
+	userID, sessionID, sessionErr := h.resolveSession(c)
+	if sessionErr == ErrMFAPending {
+		mfaURL := fmt.Sprintf("%s/mfa-verify?redirect=%s",
+			h.cfg.FrontendBaseURL,
+			url.QueryEscape(c.Request.URL.String()),
+		)
+		c.Redirect(http.StatusFound, mfaURL)
+		return
+	}
 
 	result, err := h.service.Authorize(c.Request.Context(), params, userID, sessionID)
 	if err != nil {
@@ -194,9 +204,26 @@ func (h *Handler) SubmitConsent(c *gin.Context) {
 // @Failure      400 {object} httpx.Response{error=httpx.ErrorResponse}
 // @Router       /oidc/token [post]
 func (h *Handler) Token(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+
 	var req TokenRequest
 	if err := c.ShouldBind(&req); err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		respondOAuth2Error(c, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	// Support client_secret_basic (HTTP Basic Auth) in addition to client_secret_post
+	if id, secret, ok := c.Request.BasicAuth(); ok {
+		if req.ClientID == "" {
+			req.ClientID = id
+		}
+		if req.ClientSecret == "" {
+			req.ClientSecret = secret
+		}
+	}
+	if req.ClientID == "" {
+		respondOAuth2Error(c, http.StatusUnauthorized, "invalid_client", "client_id is required")
 		return
 	}
 
@@ -209,12 +236,12 @@ func (h *Handler) Token(c *gin.Context) {
 	case "refresh_token":
 		resp, err = h.service.RefreshTokens(c.Request.Context(), req)
 	default:
-		httpx.RespondError(c, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token", nil)
+		respondOAuth2Error(c, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token")
 		return
 	}
 
 	if err != nil {
-		h.handleOAuthError(c, err)
+		h.handleOAuth2SpecError(c, err)
 		return
 	}
 
@@ -232,13 +259,17 @@ func (h *Handler) Token(c *gin.Context) {
 func (h *Handler) UserInfo(c *gin.Context) {
 	accessToken := extractBearerToken(c)
 	if accessToken == "" {
-		httpx.RespondError(c, http.StatusUnauthorized, "invalid_token", "Bearer token required", nil)
+		c.Header("WWW-Authenticate", `Bearer error="invalid_token", error_description="Bearer token required"`)
+		respondOAuth2Error(c, http.StatusUnauthorized, "invalid_token", "Bearer token required")
 		return
 	}
 
 	info, err := h.service.UserInfo(c.Request.Context(), accessToken)
 	if err != nil {
-		h.handleOAuthError(c, err)
+		if err == ErrTokenInvalid || err == ErrSessionInactive {
+			c.Header("WWW-Authenticate", `Bearer error="invalid_token"`)
+		}
+		h.handleOAuth2SpecError(c, err)
 		return
 	}
 
@@ -257,12 +288,16 @@ func (h *Handler) UserInfo(c *gin.Context) {
 func (h *Handler) Revoke(c *gin.Context) {
 	var req RevokeRequest
 	if err := c.ShouldBind(&req); err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		respondOAuth2Error(c, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 
-	_ = h.service.Revoke(c.Request.Context(), req.Token)
-	httpx.Respond(c, http.StatusOK, gin.H{"revoked": true})
+	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
+	if err := h.service.Revoke(c.Request.Context(), clientID, clientSecret, req.Token); err != nil {
+		h.handleOAuth2SpecError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"revoked": true})
 }
 
 // Logout revokes all tokens for a user-client pair
@@ -302,27 +337,42 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 	postLogoutRedirectURI := c.Query("post_logout_redirect_uri")
 	state := c.Query("state")
 
-	var sessionID uuid.UUID
-	var userID uuid.UUID
-	var err error
-
-	// 1. Try to resolve session from id_token_hint
-	if idTokenHint != "" {
-		claims, err := h.service.VerifyIDToken(idTokenHint)
-		if err == nil && claims.Sid != "" {
-			sessionID, _ = uuid.Parse(claims.Sid)
-			userID, _ = uuid.Parse(claims.Sub)
-		}
+	// Require a valid id_token_hint for automatic GET-based RP-Initiated Logout
+	// to prevent cross-site logout CSRF (e.g. <img src=".../oidc/logout">).
+	if idTokenHint == "" {
+		c.Redirect(http.StatusFound, h.cfg.FrontendBaseURL+"/logout")
+		return
 	}
 
-	// 2. Fallback to platform session cookie
+	claims, err := h.service.VerifyIDToken(idTokenHint)
+	if err != nil {
+		c.Redirect(http.StatusFound, h.cfg.FrontendBaseURL+"/logout")
+		return
+	}
+
+	clientID := claims.Aud
+	var sessionID uuid.UUID
+	var userID uuid.UUID
+
+	if claims.Sid != "" {
+		sessionID, _ = uuid.Parse(claims.Sid)
+	}
+	if claims.Sub != "" {
+		userID, _ = uuid.Parse(claims.Sub)
+	}
+
+	// Fallback to platform session cookie only if sid wasn't in token and cookie user matches token sub
 	if sessionID == uuid.Nil {
-		userID, sessionID, err = h.resolveSession(c)
+		cookieUserID, cookieSessionID, cookieErr := h.resolveSession(c)
+		if cookieErr == nil && (userID == uuid.Nil || cookieUserID == userID) {
+			userID = cookieUserID
+			sessionID = cookieSessionID
+		}
 	}
 
 	var frontChannelURLs []string
 	if sessionID != uuid.Nil && userID != uuid.Nil {
-		// 3. Trigger SLO and revoke OIDC tokens / platform session
+		// Trigger SLO and revoke OIDC tokens / platform session
 		frontChannelURLs, err = h.service.PerformSingleLogout(c.Request.Context(), sessionID)
 		if err == nil {
 			_ = h.sessionsService.Revoke(c.Request.Context(), userID, sessionID)
@@ -330,10 +380,10 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 		}
 	}
 
-	// 4. Validate and construct redirect URL
+	// Validate post_logout_redirect_uri strictly against the client identified by id_token_hint
 	redirectURL := h.cfg.FrontendBaseURL
-	if postLogoutRedirectURI != "" {
-		if h.service.ValidatePostLogoutRedirectURI(c.Request.Context(), postLogoutRedirectURI) {
+	if postLogoutRedirectURI != "" && clientID != "" {
+		if h.service.ValidatePostLogoutRedirectURI(c.Request.Context(), clientID, postLogoutRedirectURI) {
 			redirectURL = postLogoutRedirectURI
 			if state != "" {
 				parsed, err := url.Parse(redirectURL)
@@ -347,58 +397,97 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 		}
 	}
 
-	// 5. If we have front-channel iframes, render HTML, otherwise redirect immediately
+	// If we have front-channel iframes, render HTML with a scoped CSP and escaped URLs
 	if len(frontChannelURLs) > 0 {
+		nonce, _ := security.GenerateToken(16)
+		frameOrigins := extractFrameOrigins(frontChannelURLs)
+		csp := fmt.Sprintf(
+			"default-src 'self'; script-src 'nonce-%s'; style-src 'nonce-%s'; frame-src %s",
+			nonce, nonce, strings.Join(frameOrigins, " "),
+		)
+		c.Header("Content-Security-Policy", csp)
 		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, buildLogoutHTML(frontChannelURLs, redirectURL))
+		c.String(http.StatusOK, buildLogoutHTML(frontChannelURLs, redirectURL, nonce))
 		return
 	}
 
 	c.Redirect(http.StatusFound, redirectURL)
 }
 
-func buildLogoutHTML(urls []string, redirectURL string) string {
+func extractFrameOrigins(urls []string) []string {
+	seen := make(map[string]struct{})
+	var origins []string
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		origin := u.Scheme + "://" + u.Host
+		if _, ok := seen[origin]; !ok {
+			seen[origin] = struct{}{}
+			origins = append(origins, origin)
+		}
+	}
+	if len(origins) == 0 {
+		return []string{"'none'"}
+	}
+	return origins
+}
+
+func buildLogoutHTML(urls []string, redirectURL string, nonce string) string {
 	var iframes strings.Builder
 	for _, u := range urls {
-		iframes.WriteString(fmt.Sprintf(`<iframe src="%s" style="display:none; width:0; height:0; border:0;"></iframe>`, u))
+		iframes.WriteString(fmt.Sprintf(`<iframe src="%s" class="hidden-frame"></iframe>`, html.EscapeString(u)))
 	}
 
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html>
 <head>
     <title>Logging out...</title>
-    <script>
+    <script nonce="%s">
         setTimeout(function() {
             window.location.href = %q;
         }, 1000);
     </script>
-</head>
-<body style="background: #0a0a0a; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0;">
-    <div style="text-align: center; max-width: 400px; padding: 2rem; background: #121212; border: 1px solid #222; border-radius: 24px; box-shadow: 0 20px 40px rgba(0,0,0,0.5);">
-        <div style="margin: 0 auto 1.5rem; width: 50px; height: 50px; border: 3px solid rgba(255,255,255,0.1); border-top-color: #3b82f6; border-radius: 50%%; animation: spin 1s linear infinite;"></div>
-        <h2 style="font-size: 1.5rem; font-weight: 800; margin: 0 0 0.5rem; letter-spacing: -0.025em;">Signing out</h2>
-        <p style="color: #a3a3a3; font-size: 0.95rem; line-height: 1.5; font-weight: 500; margin: 0;">Logging you out of all connected applications safely...</p>
-    </div>
-    <style>
-        @keyframes spin {
-            to { transform: rotate(360deg); }
-        }
+    <style nonce="%s">
+        body { background: #0a0a0a; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+        .card { text-align: center; max-width: 400px; padding: 2rem; background: #121212; border: 1px solid #222; border-radius: 24px; box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
+        .spinner { margin: 0 auto 1.5rem; width: 50px; height: 50px; border: 3px solid rgba(255,255,255,0.1); border-top-color: #3b82f6; border-radius: 50%%; animation: spin 1s linear infinite; }
+        h2 { font-size: 1.5rem; font-weight: 800; margin: 0 0 0.5rem; letter-spacing: -0.025em; }
+        p { color: #a3a3a3; font-size: 0.95rem; line-height: 1.5; font-weight: 500; margin: 0; }
+        .hidden-frame { display: none; width: 0; height: 0; border: 0; }
+        @keyframes spin { to { transform: rotate(360deg); } }
     </style>
+</head>
+<body>
+    <div class="card">
+        <div class="spinner"></div>
+        <h2>Signing out</h2>
+        <p>Logging you out of all connected applications safely...</p>
+    </div>
     %s
 </body>
-</html>`, redirectURL, iframes.String())
+</html>`, html.EscapeString(nonce), redirectURL, html.EscapeString(nonce), iframes.String())
 }
 
 func ClearSessionCookie(c *gin.Context, cfg *config.Config) {
-	c.SetCookie(
-		cfg.SessionCookieName,
-		"",
-		-1,
-		"/",
-		cfg.SessionCookieDomain,
-		cfg.SessionCookieSecure,
-		true,
-	)
+	sameSite := http.SameSiteLaxMode
+	switch strings.ToLower(cfg.SessionCookieSameSite) {
+	case "strict":
+		sameSite = http.SameSiteStrictMode
+	case "none":
+		sameSite = http.SameSiteNoneMode
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     cfg.SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		Domain:   cfg.SessionCookieDomain,
+		HttpOnly: true,
+		Secure:   cfg.SessionCookieSecure,
+		MaxAge:   -1,
+		SameSite: sameSite,
+	})
 }
 
 // Discovery returns the OpenID Connect discovery document
@@ -436,11 +525,18 @@ func (h *Handler) JWKS(c *gin.Context) {
 func (h *Handler) Introspect(c *gin.Context) {
 	var req IntrospectRequest
 	if err := c.ShouldBind(&req); err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		respondOAuth2Error(c, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
+	resp, err := h.service.Introspect(c.Request.Context(), clientID, clientSecret, req.Token)
+	if err != nil {
+		h.handleOAuth2SpecError(c, err)
 		return
 	}
 	// Always return 200 per RFC 7662 — inactive if invalid
-	c.JSON(http.StatusOK, h.service.Introspect(c.Request.Context(), req.Token))
+	c.JSON(http.StatusOK, resp)
 }
 
 func (h *Handler) resolveSession(c *gin.Context) (uuid.UUID, uuid.UUID, error) {
@@ -456,10 +552,52 @@ func (h *Handler) resolveSession(c *gin.Context) (uuid.UUID, uuid.UUID, error) {
 
 	session, err := h.sessionsService.Validate(c.Request.Context(), token, deviceID)
 	if err != nil {
+		if err == sessions.ErrMFAPending {
+			return uuid.Nil, uuid.Nil, ErrMFAPending
+		}
 		return uuid.Nil, uuid.Nil, ErrSessionRequired
 	}
 
 	return session.UserID, session.ID, nil
+}
+
+func extractClientCredentials(c *gin.Context, bodyClientID string, bodyClientSecret string) (string, string) {
+	clientID := bodyClientID
+	clientSecret := bodyClientSecret
+	if id, secret, ok := c.Request.BasicAuth(); ok {
+		if clientID == "" {
+			clientID = id
+		}
+		if clientSecret == "" {
+			clientSecret = secret
+		}
+	}
+	return clientID, clientSecret
+}
+
+func respondOAuth2Error(c *gin.Context, status int, errCode string, description string) {
+	c.JSON(status, gin.H{
+		"error":             errCode,
+		"error_description": description,
+	})
+}
+
+func (h *Handler) handleOAuth2SpecError(c *gin.Context, err error) {
+	switch err {
+	case ErrInvalidClient, ErrClientSecretInvalid:
+		c.Header("WWW-Authenticate", `Basic realm="oidc"`)
+		respondOAuth2Error(c, http.StatusUnauthorized, "invalid_client", err.Error())
+	case ErrCodeInvalid, ErrCodeExpired, ErrPKCEFailed, ErrInvalidRedirectURI:
+		respondOAuth2Error(c, http.StatusBadRequest, "invalid_grant", err.Error())
+	case ErrTokenInvalid, ErrSessionInactive:
+		respondOAuth2Error(c, http.StatusUnauthorized, "invalid_token", err.Error())
+	case ErrSigningKey:
+		respondOAuth2Error(c, http.StatusInternalServerError, "server_error", "OIDC signing not configured")
+	case ErrUnsupportedGrant:
+		respondOAuth2Error(c, http.StatusBadRequest, "unsupported_grant_type", err.Error())
+	default:
+		respondOAuth2Error(c, http.StatusBadRequest, "invalid_request", err.Error())
+	}
 }
 
 func extractBearerToken(c *gin.Context) string {

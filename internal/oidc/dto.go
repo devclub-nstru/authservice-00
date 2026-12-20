@@ -4,7 +4,7 @@ type TokenRequest struct {
 	GrantType    string `form:"grant_type" binding:"required"`
 	Code         string `form:"code"`
 	RedirectURI  string `form:"redirect_uri"`
-	ClientID     string `form:"client_id" binding:"required"`
+	ClientID     string `form:"client_id"`
 	ClientSecret string `form:"client_secret"`
 	CodeVerifier string `form:"code_verifier"`
 	RefreshToken string `form:"refresh_token"`
@@ -14,24 +14,29 @@ type TokenResponse struct {
 	AccessToken  string `json:"access_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int    `json:"expires_in"`
+	Scope        string `json:"scope,omitempty"`
 	IDToken      string `json:"id_token,omitempty"`
 	RefreshToken string `json:"refresh_token,omitempty"`
 }
 
 type UserInfoResponse struct {
 	Sub           string  `json:"sub"`
-	Email         string  `json:"email"`
-	EmailVerified bool    `json:"email_verified"`
+	Email         string  `json:"email,omitempty"`
+	EmailVerified *bool   `json:"email_verified,omitempty"`
 	Name          *string `json:"name,omitempty"`
 	Picture       *string `json:"picture,omitempty"`
 }
 
 type RevokeRequest struct {
-	Token string `form:"token" json:"token" binding:"required"`
+	Token        string `form:"token" json:"token" binding:"required"`
+	ClientID     string `form:"client_id" json:"client_id"`
+	ClientSecret string `form:"client_secret" json:"client_secret"`
 }
 
 type IntrospectRequest struct {
-	Token string `form:"token" json:"token" binding:"required"`
+	Token        string `form:"token" json:"token" binding:"required"`
+	ClientID     string `form:"client_id" json:"client_id"`
+	ClientSecret string `form:"client_secret" json:"client_secret"`
 }
 
 type IntrospectResponse struct {
