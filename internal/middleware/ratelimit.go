@@ -7,7 +7,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,13 +42,23 @@ func getRateLimitRedis() *redis.Client {
 	return rlRedisClient
 }
 
+// RateLimitDecision holds the result of a token bucket check or consumption.
+type RateLimitDecision struct {
+	Allowed       bool
+	Limit         int
+	Remaining     int
+	RetryAfterSec int
+}
+
 // redisTokenBucketScript atomically refills and consumes 1 token from a Redis-backed token bucket.
+// Returns {allowed (0|1), remaining_tokens, retry_after_sec}.
 var redisTokenBucketScript = redis.NewScript(`
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
 local rate = tonumber(ARGV[2])
 local now_ms = tonumber(ARGV[3])
 local ttl_sec = tonumber(ARGV[4])
+local consume = tonumber(ARGV[5])
 
 local data = redis.call("HMGET", key, "tokens", "last_ms")
 local tokens = tonumber(data[1])
@@ -62,21 +74,29 @@ else
 end
 
 local allowed = 0
+local retry_after = 0
 if tokens >= 1.0 then
-	tokens = tokens - 1.0
 	allowed = 1
+	if consume == 1 then
+		tokens = tokens - 1.0
+	end
+else
+	retry_after = math.max(1, math.ceil((1.0 - tokens) / rate))
 end
 
-redis.call("HSET", key, "tokens", tokens, "last_ms", last_ms)
-redis.call("EXPIRE", key, ttl_sec)
-return allowed
+if consume == 1 then
+	redis.call("HSET", key, "tokens", tokens, "last_ms", last_ms)
+	redis.call("EXPIRE", key, ttl_sec)
+end
+
+return {allowed, math.floor(tokens), retry_after}
 `)
 
 // KeyExtractor defines a function that extracts a rate limiting key from the context.
 // It returns the key and a boolean indicating if the key was found.
 type KeyExtractor func(c *gin.Context) (string, bool)
 
-// TokenBucket implements a leaky/token bucket rate limiter.
+// TokenBucket implements a token bucket rate limiter.
 type TokenBucket struct {
 	tokens     float64
 	capacity   float64
@@ -85,22 +105,42 @@ type TokenBucket struct {
 	mu         sync.Mutex
 }
 
-// Take attempts to take a token from the bucket. Returns true if successful.
-func (tb *TokenBucket) Take() bool {
+func (tb *TokenBucket) eval(consume bool) RateLimitDecision {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
 	now := time.Now()
-	elapsed := now.Sub(tb.lastRefill).Seconds()
+	elapsed := math.Max(0, now.Sub(tb.lastRefill).Seconds())
 
 	tb.tokens = math.Min(tb.capacity, tb.tokens+(elapsed*tb.refillRate))
 	tb.lastRefill = now
 
 	if tb.tokens >= 1.0 {
-		tb.tokens -= 1.0
-		return true
+		if consume {
+			tb.tokens -= 1.0
+		}
+		return RateLimitDecision{
+			Allowed:   true,
+			Limit:     int(tb.capacity),
+			Remaining: int(math.Floor(tb.tokens)),
+		}
 	}
-	return false
+
+	retryAfter := int(math.Ceil((1.0 - tb.tokens) / tb.refillRate))
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	return RateLimitDecision{
+		Allowed:       false,
+		Limit:         int(tb.capacity),
+		Remaining:     0,
+		RetryAfterSec: retryAfter,
+	}
+}
+
+// Take attempts to take a token from the bucket. Returns true if successful.
+func (tb *TokenBucket) Take() bool {
+	return tb.eval(true).Allowed
 }
 
 type limiterEntry struct {
@@ -125,16 +165,24 @@ func newLimiterStore(capacity, rate float64) *limiterStore {
 		ticker := time.NewTicker(2 * time.Minute)
 		defer ticker.Stop()
 		for range ticker.C {
-			s.evict(5 * time.Minute)
+			s.evict(15 * time.Minute)
 		}
 	}()
 	return s
 }
 
-func (s *limiterStore) take(key string) bool {
+func (s *limiterStore) eval(key string, consume bool) RateLimitDecision {
 	s.mu.Lock()
 	entry, ok := s.entries[key]
 	if !ok {
+		if !consume {
+			s.mu.Unlock()
+			return RateLimitDecision{
+				Allowed:   true,
+				Limit:     int(s.capacity),
+				Remaining: int(s.capacity),
+			}
+		}
 		entry = &limiterEntry{
 			bucket: &TokenBucket{
 				tokens:     s.capacity,
@@ -149,7 +197,7 @@ func (s *limiterStore) take(key string) bool {
 	bucket := entry.bucket
 	s.mu.Unlock()
 
-	return bucket.Take()
+	return bucket.eval(consume)
 }
 
 func (s *limiterStore) evict(idleTimeout time.Duration) {
@@ -179,10 +227,89 @@ func getStore(name string, capacity, rate float64) *limiterStore {
 	return s
 }
 
-// ExtractIP extracts the client IP address.
+func evalBucket(name string, key string, limit int, window time.Duration, consume bool) RateLimitDecision {
+	if limit <= 0 || window <= 0 {
+		return RateLimitDecision{Allowed: true}
+	}
+
+	capacity := float64(limit)
+	rate := float64(limit) / window.Seconds()
+	store := getStore(name, capacity, rate)
+
+	if rc := getRateLimitRedis(); rc != nil {
+		ttlSec := int(math.Ceil(window.Seconds())) * 2
+		if ttlSec < 60 {
+			ttlSec = 60
+		}
+		consumeFlag := 0
+		if consume {
+			consumeFlag = 1
+		}
+		res, err := redisTokenBucketScript.Run(
+			context.Background(),
+			rc,
+			[]string{name + ":" + key},
+			capacity,
+			rate,
+			time.Now().UnixMilli(),
+			ttlSec,
+			consumeFlag,
+		).Int64Slice()
+		if err == nil && len(res) == 3 {
+			return RateLimitDecision{
+				Allowed:       res[0] == 1,
+				Limit:         limit,
+				Remaining:     int(res[1]),
+				RetryAfterSec: int(res[2]),
+			}
+		}
+	}
+
+	return store.eval(key, consume)
+}
+
+// AllowKey consumes 1 token from a named bucket for the given key and returns the decision.
+// Useful for post-authentication rate limiting inside handlers (e.g. after verifying client_secret).
+func AllowKey(name string, key string, limit int, window time.Duration) RateLimitDecision {
+	return evalBucket(name, key, limit, window, true)
+}
+
+// PeekKey checks whether a named bucket for the given key currently has >= 1 token without consuming.
+func PeekKey(name string, key string, limit int, window time.Duration) RateLimitDecision {
+	return evalBucket(name, key, limit, window, false)
+}
+
+// WriteRateLimitHeaders writes standard rate-limit headers to the HTTP response.
+func WriteRateLimitHeaders(c *gin.Context, d RateLimitDecision) {
+	if d.Limit <= 0 {
+		return
+	}
+	c.Header("X-RateLimit-Limit", strconv.Itoa(d.Limit))
+	c.Header("X-RateLimit-Remaining", strconv.Itoa(d.Remaining))
+	if !d.Allowed && d.RetryAfterSec > 0 {
+		c.Header("Retry-After", strconv.Itoa(d.RetryAfterSec))
+		c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Unix()+int64(d.RetryAfterSec), 10))
+	}
+}
+
+// NormalizeIP normalizes IPv4-mapped IPv6 addresses to IPv4 and masks IPv6 addresses to /64
+// so a single attacker cannot bypass IP rate limits by rotating addresses inside their /64 prefix.
+func NormalizeIP(ipStr string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
+		return ipStr
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
+// ExtractIP extracts the normalized client IP address (IPv4 exact, IPv6 /64).
 func ExtractIP() KeyExtractor {
 	return func(c *gin.Context) (string, bool) {
-		return "ip:" + c.ClientIP(), true
+		return "ip:" + NormalizeIP(c.ClientIP()), true
 	}
 }
 
@@ -204,7 +331,7 @@ func readBoundedBody(c *gin.Context) ([]byte, bool) {
 	return bodyBytes, true
 }
 
-// ExtractEmail extracts the email from the JSON request body.
+// ExtractEmail extracts and lowercases the email from the JSON request body.
 func ExtractEmail() KeyExtractor {
 	return func(c *gin.Context) (string, bool) {
 		bodyBytes, ok := readBoundedBody(c)
@@ -215,8 +342,11 @@ func ExtractEmail() KeyExtractor {
 		var payload struct {
 			Email string `json:"email"`
 		}
-		if err := json.Unmarshal(bodyBytes, &payload); err == nil && payload.Email != "" {
-			return "email:" + payload.Email, true
+		if err := json.Unmarshal(bodyBytes, &payload); err == nil {
+			email := strings.ToLower(strings.TrimSpace(payload.Email))
+			if email != "" {
+				return "email:" + email, true
+			}
 		}
 		return "", false
 	}
@@ -273,23 +403,36 @@ func ExtractUser() KeyExtractor {
 	}
 }
 
+// ExtractComposite combines multiple extractors into a single composite key (e.g. ip + email).
+// Returns ("", false) if any component extractor fails to find a value.
+func ExtractComposite(extractors ...KeyExtractor) KeyExtractor {
+	return func(c *gin.Context) (string, bool) {
+		parts := make([]string, 0, len(extractors))
+		for _, ext := range extractors {
+			k, ok := ext(c)
+			if !ok || k == "" {
+				return "", false
+			}
+			parts = append(parts, k)
+		}
+		if len(parts) == 0 {
+			return "", false
+		}
+		return strings.Join(parts, "|"), true
+	}
+}
+
 // RateLimit returns a Gin middleware that enforces a token bucket rate limit.
-// It uses the provided KeyExtractors to determine the key (e.g., email, IP).
-// The first extractor to return a key is used. If none return a key, it falls back to IP.
-// limit is the maximum burst capacity, window is the time frame for `limit` tokens to be refilled.
+// The first extractor to return a key is used. If none return a key, it falls back to normalized IP.
 func RateLimit(name string, limit int, window time.Duration, extractors ...KeyExtractor) gin.HandlerFunc {
 	if limit <= 0 || window <= 0 {
 		return func(c *gin.Context) { c.Next() }
 	}
 
-	capacity := float64(limit)
-	rate := float64(limit) / window.Seconds()
-	store := getStore(name, capacity, rate)
-
 	return func(c *gin.Context) {
 		var key string
 		found := false
-		
+
 		for _, ext := range extractors {
 			if k, ok := ext(c); ok {
 				key = k
@@ -299,38 +442,101 @@ func RateLimit(name string, limit int, window time.Duration, extractors ...KeyEx
 		}
 
 		if !found {
-			key = "ip:" + c.ClientIP()
+			key = "ip:" + NormalizeIP(c.ClientIP())
 		}
 
-		allowed := false
-		if rc := getRateLimitRedis(); rc != nil {
-			ttlSec := int(math.Ceil(window.Seconds())) * 2
-			if ttlSec < 60 {
-				ttlSec = 60
-			}
-			res, err := redisTokenBucketScript.Run(
-				context.Background(),
-				rc,
-				[]string{name + ":" + key},
-				capacity,
-				rate,
-				time.Now().UnixMilli(),
-				ttlSec,
-			).Int()
-			if err == nil {
-				allowed = res == 1
-			} else {
-				allowed = store.take(key)
-			}
-		} else {
-			allowed = store.take(key)
-		}
+		decision := evalBucket(name, key, limit, window, true)
+		WriteRateLimitHeaders(c, decision)
 
-		if !allowed {
+		if !decision.Allowed {
 			httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many requests, please slow down", nil)
 			c.Abort()
 			return
 		}
 		c.Next()
 	}
+}
+
+// RateLimitIfKey works like RateLimit but skips limiting if none of the extractors match,
+// instead of falling back to IP. Use this for secondary actor/composite buckets when a
+// dedicated IP flood backstop is already applied.
+func RateLimitIfKey(name string, limit int, window time.Duration, extractors ...KeyExtractor) gin.HandlerFunc {
+	if limit <= 0 || window <= 0 {
+		return func(c *gin.Context) { c.Next() }
+	}
+
+	return func(c *gin.Context) {
+		var key string
+		found := false
+		for _, ext := range extractors {
+			if k, ok := ext(c); ok {
+				key = k
+				found = true
+				break
+			}
+		}
+		if !found {
+			c.Next()
+			return
+		}
+
+		decision := evalBucket(name, key, limit, window, true)
+		WriteRateLimitHeaders(c, decision)
+
+		if !decision.Allowed {
+			httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many requests, please slow down", nil)
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// FailureRateLimit enforces an outcome-based token bucket:
+//   - Before the handler runs, it checks whether the bucket is exhausted (without consuming a token).
+//   - After the handler runs, it consumes a token ONLY if isFailure(c) returns true.
+//
+// Successful requests never burn the failure quota, making this NAT-safe while still blocking
+// credential stuffing and brute-force attacks.
+func FailureRateLimit(name string, limit int, window time.Duration, isFailure func(*gin.Context) bool, extractors ...KeyExtractor) gin.HandlerFunc {
+	if limit <= 0 || window <= 0 {
+		return func(c *gin.Context) { c.Next() }
+	}
+
+	return func(c *gin.Context) {
+		var key string
+		found := false
+		for _, ext := range extractors {
+			if k, ok := ext(c); ok {
+				key = k
+				found = true
+				break
+			}
+		}
+		if !found {
+			c.Next()
+			return
+		}
+
+		peek := evalBucket(name, key, limit, window, false)
+		if !peek.Allowed {
+			WriteRateLimitHeaders(c, peek)
+			httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please try again later", nil)
+			c.Abort()
+			return
+		}
+
+		c.Next()
+
+		if isFailure != nil && isFailure(c) {
+			decision := evalBucket(name, key, limit, window, true)
+			WriteRateLimitHeaders(c, decision)
+		}
+	}
+}
+
+// IsAuthFailure returns true for failed authentication/credential attempts (400/401/403).
+func IsAuthFailure(c *gin.Context) bool {
+	status := c.Writer.Status()
+	return status == http.StatusUnauthorized || status == http.StatusBadRequest || status == http.StatusForbidden
 }

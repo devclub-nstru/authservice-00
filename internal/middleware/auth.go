@@ -3,6 +3,7 @@ package middleware
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"kael/internal/config"
 	"kael/internal/ctxkeys"
@@ -27,6 +28,12 @@ func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFu
 			switch {
 			case errors.Is(err, sessions.ErrDeviceMismatch):
 				sessions.ClearAuthCookies(c, cfg)
+				if d := AllowKey("rl:session:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 30, 5*time.Minute); !d.Allowed {
+					WriteRateLimitHeaders(c, d)
+					httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please slow down", nil)
+					c.Abort()
+					return
+				}
 				httpx.RespondError(c, http.StatusUnauthorized, "device_mismatch", "device id mismatch", nil)
 			case errors.Is(err, sessions.ErrTokenExpired):
 				httpx.RespondError(c, http.StatusUnauthorized, "token_expired", "access token expired", nil)
@@ -39,6 +46,12 @@ func RequireSession(cfg *config.Config, service *sessions.Service) gin.HandlerFu
 				httpx.RespondError(c, http.StatusForbidden, "email_not_verified", "email verification required", nil)
 			default:
 				sessions.ClearAuthCookies(c, cfg)
+				if d := AllowKey("rl:session:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 30, 5*time.Minute); !d.Allowed {
+					WriteRateLimitHeaders(c, d)
+					httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, please slow down", nil)
+					c.Abort()
+					return
+				}
 				httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "invalid session", nil)
 			}
 			c.Abort()

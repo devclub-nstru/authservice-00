@@ -3,6 +3,7 @@ package middleware
 import (
 	"crypto/subtle"
 	"net/http"
+	"time"
 
 	"kael/internal/clients"
 	"kael/internal/ctxkeys"
@@ -28,7 +29,21 @@ func RequireClientCredentials(clientsRepo *clients.Repository) gin.HandlerFunc {
 			}
 		}
 
+		recordFail := func() bool {
+			d := AllowKey("rl:m2m:fail:ip", "ip:"+NormalizeIP(c.ClientIP()), 20, time.Minute)
+			if !d.Allowed {
+				WriteRateLimitHeaders(c, d)
+				httpx.RespondError(c, http.StatusTooManyRequests, "rate_limited", "too many invalid client authentication attempts", nil)
+				c.Abort()
+				return true
+			}
+			return false
+		}
+
 		if clientID == "" || clientSecret == "" {
+			if recordFail() {
+				return
+			}
 			httpx.RespondError(c, http.StatusUnauthorized, "client_auth_required", "X-Client-ID and X-Client-Secret headers required", nil)
 			c.Abort()
 			return
@@ -36,6 +51,9 @@ func RequireClientCredentials(clientsRepo *clients.Repository) gin.HandlerFunc {
 
 		client, err := clientsRepo.FindByClientID(c.Request.Context(), clientID)
 		if err != nil {
+			if recordFail() {
+				return
+			}
 			httpx.RespondError(c, http.StatusUnauthorized, "invalid_client", "invalid client credentials", nil)
 			c.Abort()
 			return
@@ -43,6 +61,9 @@ func RequireClientCredentials(clientsRepo *clients.Repository) gin.HandlerFunc {
 
 		secretHash := security.HashToken(clientSecret)
 		if subtle.ConstantTimeCompare([]byte(secretHash), []byte(client.ClientSecretHash)) != 1 {
+			if recordFail() {
+				return
+			}
 			httpx.RespondError(c, http.StatusUnauthorized, "invalid_client", "invalid client credentials", nil)
 			c.Abort()
 			return

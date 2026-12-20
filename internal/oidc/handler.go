@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"kael/internal/audit"
 	"kael/internal/config"
 	"kael/internal/httpx"
+	"kael/internal/middleware"
 	"kael/internal/security"
 	"kael/internal/sessions"
 
@@ -249,6 +251,16 @@ func (h *Handler) Token(c *gin.Context) {
 		return
 	}
 
+	if err := h.service.AuthenticateClient(c.Request.Context(), req.ClientID, req.ClientSecret); err != nil {
+		h.handleOAuth2SpecError(c, err)
+		return
+	}
+	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+req.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+		middleware.WriteRateLimitHeaders(c, d)
+		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
+		return
+	}
+
 	var resp *TokenResponse
 	var err error
 
@@ -295,6 +307,11 @@ func (h *Handler) UserInfo(c *gin.Context) {
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
+	if d := middleware.AllowKey("rl:oidc_userinfo:user", "user:"+info.Sub, h.cfg.AuthRateLimitPerMinute, time.Minute); !d.Allowed {
+		middleware.WriteRateLimitHeaders(c, d)
+		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+		return
+	}
 
 	c.JSON(http.StatusOK, info)
 }
@@ -320,6 +337,15 @@ func (h *Handler) Revoke(c *gin.Context) {
 	}
 
 	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
+	if err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret); err != nil {
+		h.handleOAuth2SpecError(c, err)
+		return
+	}
+	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+clientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+		middleware.WriteRateLimitHeaders(c, d)
+		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
+		return
+	}
 	if err := h.service.Revoke(c.Request.Context(), clientID, clientSecret, req.Token); err != nil {
 		h.handleOAuth2SpecError(c, err)
 		return
@@ -520,6 +546,7 @@ func buildLogoutHTML(urls []string, redirectURL string, nonce string) string {
 // @Success      200 {object} DiscoveryDocument
 // @Router       /.well-known/openid-configuration [get]
 func (h *Handler) Discovery(c *gin.Context) {
+	c.Header("Cache-Control", "public, max-age=3600")
 	c.JSON(http.StatusOK, h.service.Discovery())
 }
 
@@ -531,6 +558,7 @@ func (h *Handler) Discovery(c *gin.Context) {
 // @Success      200 {object} JWKSDocument
 // @Router       /.well-known/jwks.json [get]
 func (h *Handler) JWKS(c *gin.Context) {
+	c.Header("Cache-Control", "public, max-age=3600")
 	c.JSON(http.StatusOK, h.service.JWKS())
 }
 
@@ -555,6 +583,15 @@ func (h *Handler) Introspect(c *gin.Context) {
 	}
 
 	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
+	if err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret); err != nil {
+		h.handleOAuth2SpecError(c, err)
+		return
+	}
+	if d := middleware.AllowKey("rl:oidc_client:authed", "client:"+clientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute); !d.Allowed {
+		middleware.WriteRateLimitHeaders(c, d)
+		respondOAuth2Error(c, http.StatusTooManyRequests, "rate_limited", "client rate limit exceeded")
+		return
+	}
 	resp, err := h.service.Introspect(c.Request.Context(), clientID, clientSecret, req.Token)
 	if err != nil {
 		h.handleOAuth2SpecError(c, err)

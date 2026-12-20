@@ -109,16 +109,16 @@ func main() {
 	oauth.RegisterRoutes(r, oauthHandler, cfg, sessionsService)
 	sessions.RegisterRoutes(r, sessionsHandler, middleware.RequireSession(cfg, sessionsService),
 		middleware.RateLimit("rl:sessions:user", cfg.SessionRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:sessions:ip", cfg.SessionRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+		middleware.RateLimit("rl:sessions:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 	mfa.RegisterRoutes(r, mfaHandler, cfg, sessionsService)
 	clients.RegisterRoutes(r, clientsHandler, middleware.RequireSession(cfg, sessionsService),
 		middleware.RateLimit("rl:clients:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:clients:ip", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+		middleware.RateLimit("rl:clients:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 	audit.RegisterRoutes(r, auditHandler, middleware.RequireSession(cfg, sessionsService),
 		middleware.RateLimit("rl:audit:user", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:audit:ip", cfg.ClientRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+		middleware.RateLimit("rl:audit:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 	oidc.RegisterRoutes(r, oidcHandler, cfg)
 	rbac.RegisterRoutes(r, rbacHandler, clientsRepo, cfg)

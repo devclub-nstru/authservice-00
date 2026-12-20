@@ -170,4 +170,105 @@ func TestExtractClientIDFormAndQuery(t *testing.T) {
 	if w2.Code != http.StatusTooManyRequests {
 		t.Fatalf("req2: expected 429, got %d", w2.Code)
 	}
+	if w2.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429")
+	}
+	if w2.Header().Get("X-RateLimit-Limit") != "1" {
+		t.Fatalf("expected X-RateLimit-Limit=1, got %q", w2.Header().Get("X-RateLimit-Limit"))
+	}
+}
+
+func TestIPv6Subnet64Normalization(t *testing.T) {
+	if got := middleware.NormalizeIP("2001:db8:abcd:12::1"); got != "2001:db8:abcd:12::/64" {
+		t.Fatalf("unexpected ipv6 /64: %q", got)
+	}
+	if got := middleware.NormalizeIP("2001:db8:abcd:12::ffff"); got != "2001:db8:abcd:12::/64" {
+		t.Fatalf("unexpected ipv6 /64: %q", got)
+	}
+	if got := middleware.NormalizeIP("::ffff:10.0.0.5"); got != "10.0.0.5" {
+		t.Fatalf("expected IPv4-mapped IPv6 to unmap to 10.0.0.5, got %q", got)
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/v6", middleware.RateLimit("test_v6_bucket", 1, time.Minute, middleware.ExtractIP()), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	req1 := httptest.NewRequest(http.MethodGet, "/v6", nil)
+	req1.RemoteAddr = "[2001:db8:abcd:12::1]:1234"
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("req1: expected 200, got %d", w1.Code)
+	}
+
+	// Different host inside the same /64 prefix must share the bucket
+	req2 := httptest.NewRequest(http.MethodGet, "/v6", nil)
+	req2.RemoteAddr = "[2001:db8:abcd:12::9999]:5678"
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusTooManyRequests {
+		t.Fatalf("req2: expected 429 for same /64 prefix, got %d", w2.Code)
+	}
+}
+
+func TestFailureRateLimitDoesNotPenalizeSuccesses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/login",
+		middleware.FailureRateLimit("test_login_fail_ip_email", 2, time.Minute, middleware.IsAuthFailure,
+			middleware.ExtractComposite(middleware.ExtractIP(), middleware.ExtractEmail())),
+		func(c *gin.Context) {
+			if c.GetHeader("X-Valid") == "true" {
+				c.Status(http.StatusOK)
+				return
+			}
+			c.Status(http.StatusUnauthorized)
+		})
+
+	// 5 successful logins from same IP & email should NEVER trip the failure limit of 2
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(`{"email":"alice@example.com"}`))
+		req.RemoteAddr = "10.0.0.1:1234"
+		req.Header.Set("X-Valid", "true")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("success %d: expected 200, got %d", i, w.Code)
+		}
+	}
+
+	// 2 failed logins consume the 2 failure tokens
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(`{"email":"alice@example.com"}`))
+		req.RemoteAddr = "10.0.0.1:1234"
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("fail %d: expected 401, got %d", i, w.Code)
+		}
+	}
+
+	// 3rd attempt from same IP & email is now blocked with 429 + Retry-After
+	reqBlocked := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(`{"email":"alice@example.com"}`))
+	reqBlocked.RemoteAddr = "10.0.0.1:1234"
+	wBlocked := httptest.NewRecorder()
+	r.ServeHTTP(wBlocked, reqBlocked)
+	if wBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 2 failures, got %d", wBlocked.Code)
+	}
+	if wBlocked.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on failure 429")
+	}
+
+	// Victim from a DIFFERENT IP can still log in (no DoS lockout across IPs)
+	reqOtherIP := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(`{"email":"alice@example.com"}`))
+	reqOtherIP.RemoteAddr = "20.0.0.2:1234"
+	reqOtherIP.Header.Set("X-Valid", "true")
+	wOtherIP := httptest.NewRecorder()
+	r.ServeHTTP(wOtherIP, reqOtherIP)
+	if wOtherIP.Code != http.StatusOK {
+		t.Fatalf("expected 200 from different IP, got %d", wOtherIP.Code)
+	}
 }

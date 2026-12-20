@@ -14,7 +14,6 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, clientsRepo *clients.Reposi
 	m2m.Use(middleware.RequireClientCredentials(clientsRepo))
 	m2m.Use(
 		middleware.RateLimit("rl:rbac:client", cfg.RBACRateLimitPerMinute, time.Minute, middleware.ExtractClientID()),
-		middleware.RateLimit("rl:rbac:ip", cfg.RBACRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 	{
 		// Permissions CRUD

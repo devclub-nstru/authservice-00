@@ -534,6 +534,12 @@ func (s *Service) issuer() string {
 	return s.cfg.APIBaseURL
 }
 
+// AuthenticateClient verifies client_id and client_secret in constant time.
+func (s *Service) AuthenticateClient(ctx context.Context, clientID string, clientSecret string) error {
+	_, err := s.authenticateClient(ctx, clientID, clientSecret)
+	return err
+}
+
 func (s *Service) authenticateClient(ctx context.Context, clientID string, clientSecret string) (*clients.Client, error) {
 	if clientID == "" {
 		return nil, ErrInvalidClient

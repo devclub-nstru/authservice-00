@@ -69,8 +69,12 @@ type Config struct {
 	OAuthRateLimitPerMinute         int
 	ClientRateLimitPerMinute        int
 	OIDCRateLimitPerMinute          int
+	OIDCClientRateLimitPerMinute    int
 	RBACRateLimitPerMinute          int
 	SessionRateLimitPerMinute       int
+	IPFloodRateLimitPerMinute       int
+	AuthedIPFloodRateLimitPerMinute int
+	IPFailureRateLimitPerWindow     int
 
 	AsynqWorkerConcurrency int
 	CleanupFastCron        string
@@ -151,8 +155,12 @@ func Load() (*Config, error) {
 		OAuthRateLimitPerMinute:         getInt("OAUTH_RATE_LIMIT_PER_MINUTE", 60),
 		ClientRateLimitPerMinute:        getInt("CLIENT_RATE_LIMIT_PER_MINUTE", 60),
 		OIDCRateLimitPerMinute:          getInt("OIDC_RATE_LIMIT_PER_MINUTE", 60),
-		RBACRateLimitPerMinute:          getInt("RBAC_RATE_LIMIT_PER_MINUTE", 100),
+		OIDCClientRateLimitPerMinute:    getInt("OIDC_CLIENT_RATE_LIMIT_PER_MINUTE", 600),
+		RBACRateLimitPerMinute:          getInt("RBAC_RATE_LIMIT_PER_MINUTE", 1000),
 		SessionRateLimitPerMinute:       getInt("SESSION_RATE_LIMIT_PER_MINUTE", 30),
+		IPFloodRateLimitPerMinute:       getInt("IP_FLOOD_RATE_LIMIT_PER_MINUTE", 300),
+		AuthedIPFloodRateLimitPerMinute: getInt("AUTHED_IP_FLOOD_RATE_LIMIT_PER_MINUTE", 600),
+		IPFailureRateLimitPerWindow:     getInt("IP_FAILURE_RATE_LIMIT_PER_WINDOW", 30),
 
 		AsynqWorkerConcurrency: getInt("ASYNQ_WORKER_CONCURRENCY", 10),
 		CleanupFastCron:        getString("CLEANUP_FAST_CRON", "*/30 * * * *"),

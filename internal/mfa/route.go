@@ -14,7 +14,7 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 	group.Use(middleware.RequireSession(cfg, sessionsService))
 	group.Use(
 		middleware.RateLimit("rl:mfa:user", cfg.MfaRateLimitPerMinute, time.Minute, middleware.ExtractUser()),
-		middleware.RateLimit("rl:mfa:ip", cfg.MfaRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+		middleware.RateLimit("rl:mfa:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 	)
 	group.POST("/totp/enable", handler.EnableTOTP)
 	group.POST("/totp/verify", handler.VerifyTOTP)
