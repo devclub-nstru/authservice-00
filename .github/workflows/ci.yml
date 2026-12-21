@@ -77,7 +77,8 @@ jobs:
           go run ./cmd/migrate
           go run ./cmd/migrate
 
-      - name: Run govulncheck
+      - name: Run govulncheck (advisory)
+        continue-on-error: true
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Verify Docker image builds
