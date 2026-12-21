@@ -1,0 +1,84 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-ci:
+    name: Build, Vet, Unit Tests & Migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: kael
+          POSTGRES_PASSWORD: kael_ci_password
+          POSTGRES_DB: kael_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U kael -d kael_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build binaries (server, worker, migrate)
+        run: go build -v ./cmd/...
+
+      - name: Run unit tests
+        run: go test -v -race -count=1 ./...
+
+      - name: Run database migrations (fresh & idempotent check)
+        env:
+          DATABASE_URL: postgresql://kael:kael_ci_password@localhost:5432/kael_ci?sslmode=disable
+        run: |
+          go run ./cmd/migrate
+          go run ./cmd/migrate
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Verify Docker image builds
+        run: docker build -t kael-ci:test .

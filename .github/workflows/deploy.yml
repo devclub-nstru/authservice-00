@@ -1,0 +1,164 @@
+name: Production Deploy
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Backend CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to VPS
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    environment: production
+
+    steps:
+      - name: Deploy to VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          ENV_FILE: ${{ secrets.ENV }}
+          OIDC_PRIVATE_KEY: ${{ secrets.OIDC_PRIVATE_KEY }}
+          OIDC_PREVIOUS_PUBLIC_KEY: ${{ secrets.OIDC_PREVIOUS_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+
+          VPS_USER="${VPS_USER:-ubuntu}"
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          trap 'rm -f ~/.ssh/id_deploy' EXIT
+
+          SSH=(ssh -i ~/.ssh/id_deploy
+            -o StrictHostKeyChecking=yes
+            -o ConnectTimeout=15)
+
+          # Upload production environment file.
+          "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'mkdir -p ~/projects'
+          printf '%s\n' "$ENV_FILE" |
+            "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'cat > ~/projects/.kael.env'
+
+          # Upload primary OIDC RS256 private key if provided via GitHub Secrets.
+          if [ -n "${OIDC_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$OIDC_PRIVATE_KEY" |
+              "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'cat > ~/projects/.kael.oidc_private.pem'
+          fi
+
+          # Upload optional previous OIDC public key for zero-downtime key rotation.
+          # When cleared from secrets, mark it for removal so retired keys don't linger.
+          if [ -n "${OIDC_PREVIOUS_PUBLIC_KEY:-}" ]; then
+            printf '%s\n' "$OIDC_PREVIOUS_PUBLIC_KEY" |
+              "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'cat > ~/projects/.kael.oidc_previous_public.pem'
+          else
+            "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'rm -f ~/projects/.kael.oidc_previous_public.pem'
+          fi
+
+          # Deploy on the VPS.
+          # Wrapped in main() so bash reads the full script before running anything;
+          # otherwise a command reading stdin can swallow the rest of the script.
+          "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'bash -s' <<'REMOTE'
+          main() {
+          set -Eeuo pipefail
+
+          cd ~/projects
+
+          if [ ! -d kael/.git ]; then
+            git clone https://github.com/devclub-nstru/authservice-00.git kael
+          fi
+
+          cd kael
+          git fetch origin main
+          git reset --hard origin/main
+
+          mv ~/projects/.kael.env .env
+          chmod 600 .env
+
+          mkdir -p .keys
+          chmod 700 .keys
+          if [ -f ~/projects/.kael.oidc_private.pem ]; then
+            mv ~/projects/.kael.oidc_private.pem .keys/oidc_private.pem
+            chmod 600 .keys/oidc_private.pem
+          fi
+
+          if [ -f ~/projects/.kael.oidc_previous_public.pem ]; then
+            mv ~/projects/.kael.oidc_previous_public.pem .keys/oidc_previous_public.pem
+            chmod 644 .keys/oidc_previous_public.pem
+          else
+            rm -f .keys/oidc_previous_public.pem
+          fi
+
+          if [ ! -s .keys/oidc_private.pem ]; then
+            echo "ERROR: .keys/oidc_private.pem is missing. Set the OIDC_PRIVATE_KEY secret or place the key on the VPS."
+            exit 1
+          fi
+
+          dc() {
+            docker compose --env-file .env \
+              -f docker-compose.yml "$@"
+          }
+
+          # Print useful diagnostics if any deployment command fails.
+          trap 'echo "Deployment failed; collecting diagnostics"; dc ps -a || true; dc logs --tail=80 server worker || true' ERR
+
+          dc config --quiet
+          dc up -d db redis
+          dc --profile migrate build server worker migrate
+
+          # Run database migrations before restarting application containers.
+          dc --profile migrate run --rm -T migrate </dev/null
+
+          # Start/recreate application services.
+          dc up -d --remove-orphans server worker
+
+          # Fail deployment if required services do not remain running.
+          for name in kael-server kael-worker; do
+            for attempt in $(seq 1 10); do
+              if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" = "true" ]; then
+                break
+              fi
+              sleep 2
+            done
+
+            if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" != "true" ]; then
+              echo "ERROR: $name did not remain running."
+              dc ps -a
+              dc logs --tail=100 server worker || true
+              exit 1
+            fi
+          done
+
+          # Verify HTTP health endpoint responds cleanly.
+          for attempt in $(seq 1 10); do
+            if curl -fsS http://127.0.0.1:8084/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+
+          if ! curl -fsS http://127.0.0.1:8084/health >/dev/null 2>&1; then
+            echo "ERROR: kael-server health check failed on :8084/health."
+            dc logs --tail=100 server || true
+            exit 1
+          fi
+
+          echo "Deployment successful."
+          dc ps -a
+          docker image prune -f
+          }
+          main
+          REMOTE
