@@ -33,6 +33,18 @@ func isClientCORSEndpoint(path string) bool {
 func CORS(cfg *config.Config, redisClient *redis.Client, db *pgxpool.Pool) gin.HandlerFunc {
 	frontendOrigin := normalizeOrigin(cfg.FrontendBaseURL)
 	return func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, "/.well-known/") {
+			c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
+			c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept")
+			if c.Request.Method == "OPTIONS" {
+				c.AbortWithStatus(http.StatusNoContent)
+				return
+			}
+			c.Next()
+			return
+		}
+
 		origin := c.Request.Header.Get("Origin")
 		normalizedReqOrigin := normalizeOrigin(origin)
 		isFrontendOrigin := frontendOrigin != "" && normalizedReqOrigin != "" && strings.EqualFold(normalizedReqOrigin, frontendOrigin)
