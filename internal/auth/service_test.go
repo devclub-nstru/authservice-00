@@ -103,7 +103,7 @@ type fakeAuthTxStore struct {
 	forceErr      error
 }
 
-func (f *fakeAuthTxStore) CreateUserWithVerification(_ context.Context, params users.CreateUserParams, verifyHash string, _ time.Time, emailPayload email.TaskPayload) (*users.User, error) {
+func (f *fakeAuthTxStore) CreateUserWithVerification(_ context.Context, params users.CreateUserParams, verifyHash string, _ time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) (*users.User, error) {
 	if f.forceErr != nil {
 		return nil, f.forceErr
 	}
@@ -116,6 +116,7 @@ func (f *fakeAuthTxStore) CreateUserWithVerification(_ context.Context, params u
 		Name:            params.Name,
 	}
 	f.users.add(u)
+	f.tokens.emailTokens[verifyHash] = fakeTokenEntry{userID: u.ID, deviceID: deviceID, txID: txID}
 	f.lastHash = verifyHash
 	f.lastEmailSent = emailPayload
 	f.sentEmails = append(f.sentEmails, emailPayload)
@@ -136,8 +137,8 @@ func (f *fakeAuthTxStore) StageEmailChangeWithEmail(ctx context.Context, userID 
 	return nil
 }
 
-func (f *fakeAuthTxStore) CreateEmailVerificationWithEmail(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time, emailPayload email.TaskPayload) error {
-	f.tokens.emailTokens[tokenHash] = fakeTokenEntry{userID: userID}
+func (f *fakeAuthTxStore) CreateEmailVerificationWithEmail(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) error {
+	f.tokens.emailTokens[tokenHash] = fakeTokenEntry{userID: userID, deviceID: deviceID, txID: txID}
 	f.sentEmails = append(f.sentEmails, emailPayload)
 	return nil
 }
@@ -202,6 +203,8 @@ func (f *fakeMFAService) TriggerChallenge(_ context.Context, _, _, _ string) err
 type fakeTokenEntry struct {
 	userID      uuid.UUID
 	targetEmail *string
+	deviceID    *string
+	txID        *string
 }
 
 type fakeTokenStore struct {
@@ -216,8 +219,8 @@ func newFakeTokenStore() *fakeTokenStore {
 	}
 }
 
-func (f *fakeTokenStore) CreateEmailVerification(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time) error {
-	f.emailTokens[tokenHash] = fakeTokenEntry{userID: userID}
+func (f *fakeTokenStore) CreateEmailVerification(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time, deviceID *string, txID *string) error {
+	f.emailTokens[tokenHash] = fakeTokenEntry{userID: userID, deviceID: deviceID, txID: txID}
 	return nil
 }
 
@@ -227,13 +230,18 @@ func (f *fakeTokenStore) CreateEmailChangeVerification(_ context.Context, userID
 	return nil
 }
 
-func (f *fakeTokenStore) ConsumeEmailVerification(_ context.Context, tokenHash string) (uuid.UUID, *string, error) {
+func (f *fakeTokenStore) ConsumeEmailVerification(_ context.Context, tokenHash string) (*tokens.EmailVerificationToken, error) {
 	entry, ok := f.emailTokens[tokenHash]
 	if !ok {
-		return uuid.Nil, nil, tokens.ErrTokenInvalid
+		return nil, tokens.ErrTokenInvalid
 	}
 	delete(f.emailTokens, tokenHash)
-	return entry.userID, entry.targetEmail, nil
+	return &tokens.EmailVerificationToken{
+		UserID:      entry.userID,
+		TargetEmail: entry.targetEmail,
+		DeviceID:    entry.deviceID,
+		TxID:        entry.txID,
+	}, nil
 }
 
 func (f *fakeTokenStore) CreatePasswordReset(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time) error {
@@ -312,14 +320,20 @@ func TestSignupSuccessDuplicateAndWeakPassword(t *testing.T) {
 	ctx := context.Background()
 
 	// Weak password rejected before touching store
-	if _, err := h.svc.Signup(ctx, SignupRequest{Email: "a@example.com", Password: "short"}); err == nil {
+	if _, _, err := h.svc.Signup(ctx, SignupRequest{Email: "a@example.com", Password: "short"}, "dev-1"); err == nil {
 		t.Fatal("expected error for weak password")
 	}
 
-	// Valid signup commits atomically and fires OnUserCreated sync
-	user, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!"})
+	// Valid signup commits atomically, stores device_id/tx, and fires OnUserCreated sync
+	user, deviceID, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!", Tx: "tx-123"}, "dev-1")
 	if err != nil {
 		t.Fatalf("Signup failed: %v", err)
+	}
+	if deviceID != "dev-1" {
+		t.Fatalf("expected deviceID dev-1, got %q", deviceID)
+	}
+	if !strings.Contains(h.txStore.lastEmailSent.Text, "tx=tx-123") {
+		t.Fatalf("expected tx query param in verification email, got %q", h.txStore.lastEmailSent.Text)
 	}
 	if h.txStore.lastHash == "" || h.txStore.lastEmailSent.To != "alice@example.com" {
 		t.Fatalf("expected verification token and email payload to be passed to AuthTxStore")
@@ -329,7 +343,7 @@ func TestSignupSuccessDuplicateAndWeakPassword(t *testing.T) {
 	}
 
 	// Duplicate email returns ErrUserExists
-	if _, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!"}); !errors.Is(err, ErrUserExists) {
+	if _, _, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!"}, "dev-1"); !errors.Is(err, ErrUserExists) {
 		t.Fatalf("expected ErrUserExists, got %v", err)
 	}
 }
@@ -486,7 +500,7 @@ func TestUpdateEmailStagesPendingAndVerifyConfirmsWithSync(t *testing.T) {
 	}
 	rawToken := strings.TrimSpace(h.txStore.sentEmails[0].Text[idx+len("token="):])
 
-	if err := h.svc.VerifyEmail(ctx, rawToken); err != nil {
+	if _, err := h.svc.VerifyEmail(ctx, rawToken, "", "1.2.3.4", "ua"); err != nil {
 		t.Fatalf("VerifyEmail failed: %v", err)
 	}
 	if u.Email != "new@example.com" || u.PendingEmail != nil || !u.EmailVerified {
@@ -495,4 +509,74 @@ func TestUpdateEmailStagesPendingAndVerifyConfirmsWithSync(t *testing.T) {
 	if h.sync.emailChangedUserID != u.ID || h.sync.emailChangedTo != "new@example.com" {
 		t.Fatalf("expected OnUserEmailChanged(%s, new@example.com), got (%s, %q)", u.ID, h.sync.emailChangedUserID, h.sync.emailChangedTo)
 	}
+}
+
+func TestVerifyEmailAutoLoginAndTxPreservation(t *testing.T) {
+	extractToken := func(t *testing.T, text string) string {
+		t.Helper()
+		idx := strings.Index(text, "token=")
+		if idx == -1 {
+			t.Fatalf("missing token= in %q", text)
+		}
+		rest := text[idx+len("token="):]
+		if amp := strings.Index(rest, "&"); amp != -1 {
+			rest = rest[:amp]
+		}
+		return strings.TrimSpace(rest)
+	}
+
+	t.Run("matching device auto-signs in and returns tx", func(t *testing.T) {
+		h := newTestHarness()
+		ctx := context.Background()
+
+		user, devID, err := h.svc.Signup(ctx, SignupRequest{
+			Email:    "same-dev@example.com",
+			Password: "StrongPassword123!",
+			Tx:       "oidc-tx-1",
+		}, "browser-dev-1")
+		if err != nil {
+			t.Fatalf("Signup failed: %v", err)
+		}
+
+		rawToken := extractToken(t, h.txStore.lastEmailSent.Text)
+		res, err := h.svc.VerifyEmail(ctx, rawToken, devID, "1.2.3.4", "ua")
+		if err != nil {
+			t.Fatalf("VerifyEmail failed: %v", err)
+		}
+		if !res.Verified || res.EmailChange || res.Tx != "oidc-tx-1" {
+			t.Fatalf("unexpected verify result: %+v", res)
+		}
+		if res.Login == nil || res.Login.Tokens == nil || res.Login.User.ID != user.ID {
+			t.Fatalf("expected auto-login session tokens on matching device, got %+v", res.Login)
+		}
+		if h.sessions.createdCount != 1 {
+			t.Fatalf("expected 1 session created, got %d", h.sessions.createdCount)
+		}
+	})
+
+	t.Run("different device verifies without auto-login and keeps tx", func(t *testing.T) {
+		h := newTestHarness()
+		ctx := context.Background()
+
+		_, _, err := h.svc.Signup(ctx, SignupRequest{
+			Email:    "other-dev@example.com",
+			Password: "StrongPassword123!",
+			Tx:       "oidc-tx-2",
+		}, "laptop-dev")
+		if err != nil {
+			t.Fatalf("Signup failed: %v", err)
+		}
+
+		rawToken := extractToken(t, h.txStore.lastEmailSent.Text)
+		res, err := h.svc.VerifyEmail(ctx, rawToken, "phone-dev", "5.6.7.8", "mobile")
+		if err != nil {
+			t.Fatalf("VerifyEmail failed: %v", err)
+		}
+		if !res.Verified || res.EmailChange || res.Tx != "oidc-tx-2" {
+			t.Fatalf("unexpected verify result: %+v", res)
+		}
+		if res.Login != nil || h.sessions.createdCount != 0 {
+			t.Fatalf("expected no auto-login on different device, got login=%+v sessions=%d", res.Login, h.sessions.createdCount)
+		}
+	})
 }

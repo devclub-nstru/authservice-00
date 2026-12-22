@@ -43,10 +43,15 @@ func (h *Handler) Signup(c *gin.Context) {
 		return
 	}
 
-	user, err := h.service.Signup(c.Request.Context(), req)
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	user, deviceID, err := h.service.Signup(c.Request.Context(), req, deviceID)
 	if err != nil {
 		h.handleError(c, err)
 		return
+	}
+
+	if deviceID != "" {
+		SetDeviceCookie(c, h.cfg, deviceID)
 	}
 
 	httpx.Respond(c, http.StatusCreated, AuthResponse{User: mapUser(user)})
@@ -402,12 +407,49 @@ func (h *Handler) EmailVerify(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.VerifyEmail(c.Request.Context(), req.Token); err != nil {
+	cookieDeviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	res, err := h.service.VerifyEmail(c.Request.Context(), req.Token, cookieDeviceID, c.ClientIP(), c.GetHeader("User-Agent"))
+	if err != nil {
 		h.handleError(c, err)
 		return
 	}
 
-	httpx.Respond(c, http.StatusOK, gin.H{"verified": true})
+	resp := gin.H{
+		"verified":     res.Verified,
+		"email_change": res.EmailChange,
+		"signed_in":    false,
+	}
+	if res.Tx != "" {
+		resp["tx"] = res.Tx
+	}
+
+	if res.Login != nil {
+		if res.Login.Tokens != nil && res.Login.DeviceID != "" {
+			SetAuthCookies(c, h.cfg, res.Login.Tokens, res.Login.DeviceID)
+			resp["signed_in"] = true
+		} else if res.Login.DeviceID != "" {
+			SetDeviceCookie(c, h.cfg, res.Login.DeviceID)
+		}
+		if res.Login.User != nil {
+			resp["user"] = mapUser(res.Login.User)
+			uid := res.Login.User.ID
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: &uid,
+				Action:      audit.ActionLoginSuccess,
+				Status:      audit.StatusSuccess,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+				Metadata:    map[string]any{"via": "email_verify", "mfa_required": res.Login.MFARequired},
+			})
+		}
+		if res.Login.MFARequired {
+			resp["mfa_required"] = true
+			resp["mfa_token"] = res.Login.MFAToken
+			resp["mfa_methods"] = res.Login.MFAMethods
+		}
+	}
+
+	httpx.Respond(c, http.StatusOK, resp)
 }
 
 // EmailResend resends the verification email
@@ -426,7 +468,8 @@ func (h *Handler) EmailResend(c *gin.Context) {
 		return
 	}
 
-	_ = h.service.ResendVerification(c.Request.Context(), req.Email)
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	_ = h.service.ResendVerification(c.Request.Context(), req.Email, deviceID, req.Tx)
 	httpx.Respond(c, http.StatusOK, gin.H{"sent": true})
 }
 

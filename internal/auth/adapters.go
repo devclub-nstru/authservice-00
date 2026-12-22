@@ -35,7 +35,7 @@ func NewPostgresAuthTxStore(db *pgxpool.Pool, usersRepo *users.Repository, token
 	}
 }
 
-func (s *PostgresAuthTxStore) CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyHash string, verifyExpires time.Time, emailPayload email.TaskPayload) (*users.User, error) {
+func (s *PostgresAuthTxStore) CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyHash string, verifyExpires time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) (*users.User, error) {
 	payloadBytes, err := json.Marshal(emailPayload)
 	if err != nil {
 		return nil, err
@@ -58,7 +58,7 @@ func (s *PostgresAuthTxStore) CreateUserWithVerification(ctx context.Context, pa
 		return nil, err
 	}
 
-	if err := s.tokensRepo.CreateEmailVerificationTx(ctx, tx, user.ID, verifyHash, verifyExpires); err != nil {
+	if err := s.tokensRepo.CreateEmailVerificationTx(ctx, tx, user.ID, verifyHash, verifyExpires, deviceID, txID); err != nil {
 		return nil, err
 	}
 
@@ -127,7 +127,7 @@ func (s *PostgresAuthTxStore) StageEmailChangeWithEmail(ctx context.Context, use
 	return tx.Commit(ctx)
 }
 
-func (s *PostgresAuthTxStore) CreateEmailVerificationWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error {
+func (s *PostgresAuthTxStore) CreateEmailVerificationWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) error {
 	payloadBytes, err := json.Marshal(emailPayload)
 	if err != nil {
 		return err
@@ -141,7 +141,7 @@ func (s *PostgresAuthTxStore) CreateEmailVerificationWithEmail(ctx context.Conte
 		_ = tx.Rollback(ctx)
 	}()
 
-	if err := s.tokensRepo.CreateEmailVerificationTx(ctx, tx, userID, tokenHash, expiresAt); err != nil {
+	if err := s.tokensRepo.CreateEmailVerificationTx(ctx, tx, userID, tokenHash, expiresAt, deviceID, txID); err != nil {
 		return err
 	}
 

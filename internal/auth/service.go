@@ -2,9 +2,11 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"kael/internal/mfa"
 	"kael/internal/security"
 	"kael/internal/sessions"
+	"kael/internal/tokens"
 	"kael/internal/users"
 
 	"github.com/google/uuid"
@@ -49,10 +52,10 @@ type UserStore interface {
 }
 
 type AuthTxStore interface {
-	CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyHash string, verifyExpires time.Time, emailPayload email.TaskPayload) (*users.User, error)
+	CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyHash string, verifyExpires time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) (*users.User, error)
 	CreatePasswordResetWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
 	StageEmailChangeWithEmail(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
-	CreateEmailVerificationWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
+	CreateEmailVerificationWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) error
 }
 
 type SessionManager interface {
@@ -64,7 +67,7 @@ type SessionManager interface {
 }
 
 type TokenStore interface {
-	ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, *string, error)
+	ConsumeEmailVerification(ctx context.Context, tokenHash string) (*tokens.EmailVerificationToken, error)
 	ConsumePasswordReset(ctx context.Context, tokenHash string) (uuid.UUID, error)
 }
 
@@ -136,6 +139,13 @@ type LoginResult struct {
 	DeviceID    string
 }
 
+type VerifyEmailResult struct {
+	Verified    bool
+	EmailChange bool
+	Tx          string
+	Login       *LoginResult
+}
+
 func NewService(deps Deps) *Service {
 	return &Service{
 		cfg:               deps.Config,
@@ -196,28 +206,34 @@ func (s *Service) DisconnectClient(ctx context.Context, userID uuid.UUID, client
 	return s.clientConnections.RemoveMember(ctx, clientID, userID)
 }
 
-func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, error) {
+func (s *Service) Signup(ctx context.Context, req SignupRequest, deviceID string) (*users.User, string, error) {
 	if err := security.ValidatePassword(req.Password); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if _, err := s.usersRepo.FindByEmail(ctx, req.Email); err == nil {
-		return nil, ErrUserExists
+		return nil, "", ErrUserExists
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+		return nil, "", err
+	}
+
+	deviceID, err := s.ensureDeviceID(deviceID)
+	if err != nil {
+		return nil, "", err
 	}
 
 	passwordHash, err := security.HashPassword(req.Password, s.cfg.BcryptCost)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	verifyToken, err := security.GenerateToken(32)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	verifyHash := security.HashToken(verifyToken)
 	verifyExpires := time.Now().Add(emailVerificationTTL)
-	verifyURL := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, verifyToken)
+	txClean := strings.TrimSpace(req.Tx)
+	verifyURL := s.buildVerifyEmailURL(verifyToken, txClean)
 	emailPayload := email.TaskPayload{
 		To:      req.Email,
 		Subject: "Verify your email",
@@ -228,6 +244,14 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 	if req.Name != "" {
 		name = &req.Name
 	}
+	var deviceIDPtr *string
+	if deviceID != "" {
+		deviceIDPtr = &deviceID
+	}
+	var txIDPtr *string
+	if txClean != "" {
+		txIDPtr = &txClean
+	}
 
 	user, err := s.txStore.CreateUserWithVerification(ctx, users.CreateUserParams{
 		Email:           req.Email,
@@ -235,9 +259,9 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 		PasswordHash:    &passwordHash,
 		PasswordEnabled: true,
 		Name:            name,
-	}, verifyHash, verifyExpires, emailPayload)
+	}, verifyHash, verifyExpires, deviceIDPtr, txIDPtr, emailPayload)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	if s.userSync != nil {
@@ -246,7 +270,7 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest) (*users.User, e
 		}
 	}
 
-	return user, nil
+	return user, deviceID, nil
 }
 
 func (s *Service) Login(ctx context.Context, req LoginRequest, deviceID string, ipAddress string, userAgent string) (*LoginResult, error) {
@@ -487,31 +511,54 @@ func (s *Service) SetPassword(ctx context.Context, userID uuid.UUID, password st
 	return s.usersRepo.SetPassword(ctx, userID, passwordHash, true)
 }
 
-func (s *Service) VerifyEmail(ctx context.Context, token string) error {
+func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID string, ipAddress string, userAgent string) (*VerifyEmailResult, error) {
 	hash := security.HashToken(token)
-	userID, targetEmail, err := s.tokensRepo.ConsumeEmailVerification(ctx, hash)
+	consumed, err := s.tokensRepo.ConsumeEmailVerification(ctx, hash)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if targetEmail != nil && *targetEmail != "" {
-		if err := s.usersRepo.ConfirmPendingEmail(ctx, userID, *targetEmail); err != nil {
+	if consumed.TargetEmail != nil && *consumed.TargetEmail != "" {
+		if err := s.usersRepo.ConfirmPendingEmail(ctx, consumed.UserID, *consumed.TargetEmail); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				return ErrUserExists
+				return nil, ErrUserExists
 			}
-			return err
+			return nil, err
 		}
 		if s.userSync != nil {
-			if err := s.userSync.OnUserEmailChanged(ctx, userID, *targetEmail); err != nil {
-				log.Printf("auth verify_email: failed to sync RBAC email for %s: %v", userID, err)
+			if err := s.userSync.OnUserEmailChanged(ctx, consumed.UserID, *consumed.TargetEmail); err != nil {
+				log.Printf("auth verify_email: failed to sync RBAC email for %s: %v", consumed.UserID, err)
 			}
 		}
-		return nil
+		return &VerifyEmailResult{Verified: true, EmailChange: true}, nil
 	}
-	return s.usersRepo.VerifyEmail(ctx, userID)
+
+	if err := s.usersRepo.VerifyEmail(ctx, consumed.UserID); err != nil {
+		return nil, err
+	}
+
+	res := &VerifyEmailResult{Verified: true}
+	if consumed.TxID != nil {
+		res.Tx = *consumed.TxID
+	}
+
+	// Only auto-sign in when the verification link is opened in the same browser
+	// that initiated signup/resend (matching HttpOnly kael_device_id cookie).
+	if consumed.DeviceID != nil && *consumed.DeviceID != "" && cookieDeviceID != "" &&
+		subtle.ConstantTimeCompare([]byte(*consumed.DeviceID), []byte(cookieDeviceID)) == 1 {
+		user, err := s.usersRepo.FindByID(ctx, consumed.UserID)
+		if err == nil && user != nil {
+			user.EmailVerified = true
+			if loginResult, err := s.CompleteLogin(ctx, user, cookieDeviceID, ipAddress, userAgent); err == nil {
+				res.Login = loginResult
+			}
+		}
+	}
+
+	return res, nil
 }
 
-func (s *Service) ResendVerification(ctx context.Context, emailAddr string) error {
+func (s *Service) ResendVerification(ctx context.Context, emailAddr string, deviceID string, txID string) error {
 	user, err := s.usersRepo.FindByEmail(ctx, emailAddr)
 	if err != nil {
 		return nil
@@ -519,7 +566,7 @@ func (s *Service) ResendVerification(ctx context.Context, emailAddr string) erro
 	if user.EmailVerified {
 		return nil
 	}
-	return s.sendVerificationEmail(ctx, user)
+	return s.sendVerificationEmail(ctx, user, deviceID, txID)
 }
 
 func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr string) error {
@@ -550,17 +597,36 @@ func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr s
 	})
 }
 
-func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User) error {
+func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User, deviceID string, txID string) error {
 	verifyToken, err := security.GenerateToken(32)
 	if err != nil {
 		return err
 	}
 	hash := security.HashToken(verifyToken)
 	expires := time.Now().Add(emailVerificationTTL)
-	verifyURL := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, verifyToken)
-	return s.txStore.CreateEmailVerificationWithEmail(ctx, user.ID, hash, expires, email.TaskPayload{
+	txClean := strings.TrimSpace(txID)
+	verifyURL := s.buildVerifyEmailURL(verifyToken, txClean)
+
+	var deviceIDPtr *string
+	if deviceID != "" {
+		deviceIDPtr = &deviceID
+	}
+	var txIDPtr *string
+	if txClean != "" {
+		txIDPtr = &txClean
+	}
+
+	return s.txStore.CreateEmailVerificationWithEmail(ctx, user.ID, hash, expires, deviceIDPtr, txIDPtr, email.TaskPayload{
 		To:      user.Email,
 		Subject: "Verify your email",
 		Text:    fmt.Sprintf("Verify your email: %s", verifyURL),
 	})
+}
+
+func (s *Service) buildVerifyEmailURL(verifyToken string, txID string) string {
+	u := fmt.Sprintf("%s/verify-email?token=%s", s.cfg.FrontendBaseURL, url.QueryEscape(verifyToken))
+	if txID != "" {
+		u += "&tx=" + url.QueryEscape(txID)
+	}
+	return u
 }

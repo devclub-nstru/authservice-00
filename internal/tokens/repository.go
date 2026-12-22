@@ -21,19 +21,27 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
 }
 
-func (r *Repository) CreateEmailVerification(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+// EmailVerificationToken holds the metadata returned when consuming an email verification token.
+type EmailVerificationToken struct {
+	UserID      uuid.UUID
+	TargetEmail *string
+	DeviceID    *string
+	TxID        *string
+}
+
+func (r *Repository) CreateEmailVerification(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, deviceID *string, txID *string) error {
 	query := `
-		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at)
-		VALUES ($1, $2, $3)`
-	_, err := r.db.Exec(ctx, query, userID, tokenHash, expiresAt)
+		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, device_id, tx_id)
+		VALUES ($1, $2, $3, $4, $5)`
+	_, err := r.db.Exec(ctx, query, userID, tokenHash, expiresAt, deviceID, txID)
 	return err
 }
 
-func (r *Repository) CreateEmailVerificationTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+func (r *Repository) CreateEmailVerificationTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, tokenHash string, expiresAt time.Time, deviceID *string, txID *string) error {
 	query := `
-		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at)
-		VALUES ($1, $2, $3)`
-	_, err := tx.Exec(ctx, query, userID, tokenHash, expiresAt)
+		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, device_id, tx_id)
+		VALUES ($1, $2, $3, $4, $5)`
+	_, err := tx.Exec(ctx, query, userID, tokenHash, expiresAt, deviceID, txID)
 	return err
 }
 
@@ -53,9 +61,9 @@ func (r *Repository) CreateEmailChangeVerificationTx(ctx context.Context, tx pgx
 	return err
 }
 
-func (r *Repository) ConsumeEmailVerification(ctx context.Context, tokenHash string) (uuid.UUID, *string, error) {
+func (r *Repository) ConsumeEmailVerification(ctx context.Context, tokenHash string) (*EmailVerificationToken, error) {
 	query := `
-		SELECT id, user_id, target_email, expires_at, used_at
+		SELECT id, user_id, target_email, device_id, tx_id, expires_at, used_at
 		FROM email_verification_tokens
 		WHERE token_hash = $1
 		FOR UPDATE`
@@ -64,39 +72,46 @@ func (r *Repository) ConsumeEmailVerification(ctx context.Context, tokenHash str
 		id          uuid.UUID
 		userID      uuid.UUID
 		targetEmail *string
+		deviceID    *string
+		txID        *string
 		expiresAt   time.Time
 		usedAt      *time.Time
 	)
 
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return uuid.Nil, nil, err
+		return nil, err
 	}
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
 
 	row := tx.QueryRow(ctx, query, tokenHash)
-	if err := row.Scan(&id, &userID, &targetEmail, &expiresAt, &usedAt); err != nil {
+	if err := row.Scan(&id, &userID, &targetEmail, &deviceID, &txID, &expiresAt, &usedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return uuid.Nil, nil, ErrTokenInvalid
+			return nil, ErrTokenInvalid
 		}
-		return uuid.Nil, nil, err
+		return nil, err
 	}
 
 	if usedAt != nil || time.Now().After(expiresAt) {
-		return uuid.Nil, nil, ErrTokenInvalid
+		return nil, ErrTokenInvalid
 	}
 
 	if _, err := tx.Exec(ctx, `UPDATE email_verification_tokens SET used_at = $2 WHERE id = $1`, id, time.Now()); err != nil {
-		return uuid.Nil, nil, err
+		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return uuid.Nil, nil, err
+		return nil, err
 	}
 
-	return userID, targetEmail, nil
+	return &EmailVerificationToken{
+		UserID:      userID,
+		TargetEmail: targetEmail,
+		DeviceID:    deviceID,
+		TxID:        txID,
+	}, nil
 }
 
 func (r *Repository) CreatePasswordReset(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {

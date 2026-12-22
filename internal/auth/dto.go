@@ -11,6 +11,7 @@ type SignupRequest struct {
 	Email    string `json:"email" binding:"required,email"`
 	Password string `json:"password" binding:"required,min=8"`
 	Name     string `json:"name" binding:"omitempty"`
+	Tx       string `json:"tx" binding:"omitempty"`
 }
 
 type LoginRequest struct {
@@ -42,6 +43,7 @@ type EmailVerifyRequest struct {
 
 type EmailResendRequest struct {
 	Email string `json:"email" binding:"required,email"`
+	Tx    string `json:"tx" binding:"omitempty"`
 }
 
 type EmailUpdateRequest struct {

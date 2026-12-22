@@ -71,6 +71,7 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 			middleware.ExtractIP()),
 		handler.PasswordReset)
 	group.POST("/email/verify",
+		middleware.CSRFOriginCheck(cfg),
 		rl.RateLimit("rl:emailverify:flood:ip", cfg.IPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 		rl.FailureRateLimit("rl:emailverify:fail:ip", cfg.IPFailureRateLimitPerWindow, 10*time.Minute, middleware.IsAuthFailure,
 			middleware.ExtractIP()),
