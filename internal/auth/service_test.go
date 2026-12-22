@@ -103,7 +103,7 @@ type fakeAuthTxStore struct {
 	forceErr      error
 }
 
-func (f *fakeAuthTxStore) CreateUserWithVerification(_ context.Context, params users.CreateUserParams, verifyHash string, _ time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) (*users.User, error) {
+func (f *fakeAuthTxStore) CreateUserWithVerification(_ context.Context, params users.CreateUserParams, verifyParams tokens.CreateEmailVerificationParams, emailPayload email.TaskPayload) (*users.User, error) {
 	if f.forceErr != nil {
 		return nil, f.forceErr
 	}
@@ -116,8 +116,9 @@ func (f *fakeAuthTxStore) CreateUserWithVerification(_ context.Context, params u
 		Name:            params.Name,
 	}
 	f.users.add(u)
-	f.tokens.emailTokens[verifyHash] = fakeTokenEntry{userID: u.ID, deviceID: deviceID, txID: txID}
-	f.lastHash = verifyHash
+	verifyParams.UserID = u.ID
+	_ = f.tokens.CreateEmailVerification(context.Background(), verifyParams)
+	f.lastHash = verifyParams.TokenHash
 	f.lastEmailSent = emailPayload
 	f.sentEmails = append(f.sentEmails, emailPayload)
 	return u, nil
@@ -132,13 +133,15 @@ func (f *fakeAuthTxStore) CreatePasswordResetWithEmail(_ context.Context, userID
 func (f *fakeAuthTxStore) StageEmailChangeWithEmail(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, _ time.Time, emailPayload email.TaskPayload) error {
 	_ = f.users.SetPendingEmail(ctx, userID, targetEmail)
 	te := targetEmail
-	f.tokens.emailTokens[tokenHash] = fakeTokenEntry{userID: userID, targetEmail: &te}
+	f.tokens.emailTokens[tokenHash] = &fakeTokenEntry{userID: userID, targetEmail: &te, createdAt: time.Now()}
 	f.sentEmails = append(f.sentEmails, emailPayload)
 	return nil
 }
 
-func (f *fakeAuthTxStore) CreateEmailVerificationWithEmail(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) error {
-	f.tokens.emailTokens[tokenHash] = fakeTokenEntry{userID: userID, deviceID: deviceID, txID: txID}
+func (f *fakeAuthTxStore) CreateEmailVerificationWithEmail(_ context.Context, verifyParams tokens.CreateEmailVerificationParams, emailPayload email.TaskPayload) error {
+	_ = f.tokens.CreateEmailVerification(context.Background(), verifyParams)
+	f.lastHash = verifyParams.TokenHash
+	f.lastEmailSent = emailPayload
 	f.sentEmails = append(f.sentEmails, emailPayload)
 	return nil
 }
@@ -201,47 +204,129 @@ func (f *fakeMFAService) TriggerChallenge(_ context.Context, _, _, _ string) err
 }
 
 type fakeTokenEntry struct {
-	userID      uuid.UUID
-	targetEmail *string
-	deviceID    *string
-	txID        *string
+	userID        uuid.UUID
+	targetEmail   *string
+	deviceID      *string
+	txID          *string
+	keepActive    bool
+	pollTokenHash *string
+	usedAt        *time.Time
+	claimedAt     *time.Time
+	createdAt     time.Time
 }
 
 type fakeTokenStore struct {
-	emailTokens map[string]fakeTokenEntry
+	emailTokens map[string]*fakeTokenEntry
+	pollTokens  map[string]*fakeTokenEntry
 	resetTokens map[string]uuid.UUID
 }
 
 func newFakeTokenStore() *fakeTokenStore {
 	return &fakeTokenStore{
-		emailTokens: make(map[string]fakeTokenEntry),
+		emailTokens: make(map[string]*fakeTokenEntry),
+		pollTokens:  make(map[string]*fakeTokenEntry),
 		resetTokens: make(map[string]uuid.UUID),
 	}
 }
 
-func (f *fakeTokenStore) CreateEmailVerification(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time, deviceID *string, txID *string) error {
-	f.emailTokens[tokenHash] = fakeTokenEntry{userID: userID, deviceID: deviceID, txID: txID}
+func (f *fakeTokenStore) CreateEmailVerification(_ context.Context, params tokens.CreateEmailVerificationParams) error {
+	entry := &fakeTokenEntry{
+		userID:        params.UserID,
+		deviceID:      params.DeviceID,
+		txID:          params.TxID,
+		keepActive:    params.KeepActive,
+		pollTokenHash: params.PollTokenHash,
+		createdAt:     time.Now(),
+	}
+	f.emailTokens[params.TokenHash] = entry
+	if params.PollTokenHash != nil && *params.PollTokenHash != "" {
+		f.pollTokens[*params.PollTokenHash] = entry
+	}
 	return nil
 }
 
 func (f *fakeTokenStore) CreateEmailChangeVerification(_ context.Context, userID uuid.UUID, targetEmail string, tokenHash string, _ time.Time) error {
 	te := targetEmail
-	f.emailTokens[tokenHash] = fakeTokenEntry{userID: userID, targetEmail: &te}
+	f.emailTokens[tokenHash] = &fakeTokenEntry{userID: userID, targetEmail: &te, createdAt: time.Now()}
 	return nil
 }
 
-func (f *fakeTokenStore) ConsumeEmailVerification(_ context.Context, tokenHash string) (*tokens.EmailVerificationToken, error) {
+func (f *fakeTokenStore) ConsumeEmailVerification(_ context.Context, tokenHash string, cookieDeviceID string, idempotencyWindow time.Duration) (*tokens.EmailVerificationToken, error) {
 	entry, ok := f.emailTokens[tokenHash]
 	if !ok {
 		return nil, tokens.ErrTokenInvalid
 	}
-	delete(f.emailTokens, tokenHash)
+	now := time.Now()
+	if entry.usedAt != nil {
+		if entry.targetEmail == nil && idempotencyWindow > 0 && now.Sub(*entry.usedAt) <= idempotencyWindow {
+			return &tokens.EmailVerificationToken{
+				UserID:          entry.userID,
+				TargetEmail:     entry.targetEmail,
+				DeviceID:        entry.deviceID,
+				TxID:            entry.txID,
+				KeepActive:      entry.keepActive,
+				AlreadyVerified: true,
+				ClaimedByCaller: false,
+			}, nil
+		}
+		return nil, tokens.ErrTokenInvalid
+	}
+	entry.usedAt = &now
+	sameDevice := entry.targetEmail == nil && entry.deviceID != nil && *entry.deviceID != "" && cookieDeviceID != "" && *entry.deviceID == cookieDeviceID
+	claimedByCaller := sameDevice && entry.claimedAt == nil
+	if claimedByCaller {
+		entry.claimedAt = &now
+	}
 	return &tokens.EmailVerificationToken{
-		UserID:      entry.userID,
-		TargetEmail: entry.targetEmail,
-		DeviceID:    entry.deviceID,
-		TxID:        entry.txID,
+		UserID:          entry.userID,
+		TargetEmail:     entry.targetEmail,
+		DeviceID:        entry.deviceID,
+		TxID:            entry.txID,
+		KeepActive:      entry.keepActive,
+		AlreadyVerified: false,
+		ClaimedByCaller: claimedByCaller,
 	}, nil
+}
+
+func (f *fakeTokenStore) PollAndClaimEmailVerification(_ context.Context, pollTokenHash string, cookieDeviceID string, claimWindow time.Duration) (*tokens.EmailVerificationPollResult, error) {
+	entry, ok := f.pollTokens[pollTokenHash]
+	if !ok {
+		return nil, tokens.ErrTokenInvalid
+	}
+	if entry.deviceID == nil || *entry.deviceID == "" || cookieDeviceID == "" || *entry.deviceID != cookieDeviceID {
+		return nil, tokens.ErrTokenInvalid
+	}
+	if entry.claimedAt != nil {
+		return &tokens.EmailVerificationPollResult{Status: "already_claimed"}, nil
+	}
+	now := time.Now()
+	if claimWindow > 0 && now.Sub(entry.createdAt) > claimWindow {
+		return &tokens.EmailVerificationPollResult{Status: "expired"}, nil
+	}
+	if entry.usedAt == nil {
+		return &tokens.EmailVerificationPollResult{Status: "pending"}, nil
+	}
+	entry.claimedAt = &now
+	return &tokens.EmailVerificationPollResult{
+		Status:     "verified",
+		UserID:     entry.userID,
+		TxID:       entry.txID,
+		KeepActive: entry.keepActive,
+	}, nil
+}
+
+func (f *fakeTokenStore) ValidatePollToken(_ context.Context, pollTokenHash string, userID uuid.UUID, cookieDeviceID string, claimWindow time.Duration) (bool, error) {
+	entry, ok := f.pollTokens[pollTokenHash]
+	if !ok {
+		return false, nil
+	}
+	if entry.userID != userID || entry.claimedAt != nil || (claimWindow > 0 && time.Since(entry.createdAt) > claimWindow) {
+		return false, nil
+	}
+	if entry.deviceID == nil || *entry.deviceID == "" || cookieDeviceID == "" || *entry.deviceID != cookieDeviceID {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (f *fakeTokenStore) CreatePasswordReset(_ context.Context, userID uuid.UUID, tokenHash string, _ time.Time) error {
@@ -277,38 +362,52 @@ func (f *fakeUserSync) OnUserEmailChanged(_ context.Context, userID uuid.UUID, n
 	return nil
 }
 
+type fakeTxChecker struct {
+	active map[string]bool
+}
+
+func (f *fakeTxChecker) IsTransactionActive(_ context.Context, txID string) bool {
+	if f.active == nil {
+		return true
+	}
+	return f.active[txID]
+}
+
 type testHarness struct {
-	svc      *Service
-	users    *fakeUserStore
-	txStore  *fakeAuthTxStore
-	sessions *fakeSessionManager
-	mfa      *fakeMFAService
-	tokens   *fakeTokenStore
-	sync     *fakeUserSync
+	svc       *Service
+	users     *fakeUserStore
+	txStore   *fakeAuthTxStore
+	sessions  *fakeSessionManager
+	mfa       *fakeMFAService
+	tokens    *fakeTokenStore
+	sync      *fakeUserSync
+	txChecker *fakeTxChecker
 }
 
 func newTestHarness() *testHarness {
 	u := newFakeUserStore()
 	toks := newFakeTokenStore()
 	h := &testHarness{
-		users:    u,
-		txStore:  &fakeAuthTxStore{users: u, tokens: toks},
-		sessions: &fakeSessionManager{},
-		mfa:      &fakeMFAService{},
-		tokens:   toks,
-		sync:     &fakeUserSync{},
+		users:     u,
+		txStore:   &fakeAuthTxStore{users: u, tokens: toks},
+		sessions:  &fakeSessionManager{},
+		mfa:       &fakeMFAService{},
+		tokens:    toks,
+		sync:      &fakeUserSync{},
+		txChecker: &fakeTxChecker{},
 	}
 	h.svc = NewService(Deps{
 		Config: &config.Config{
 			BcryptCost:      bcrypt.MinCost,
 			FrontendBaseURL: "https://app.example.com",
 		},
-		Users:    h.users,
-		TxStore:  h.txStore,
-		Sessions: h.sessions,
-		MFA:      h.mfa,
-		Tokens:   h.tokens,
-		UserSync: h.sync,
+		Users:     h.users,
+		TxStore:   h.txStore,
+		Sessions:  h.sessions,
+		MFA:       h.mfa,
+		Tokens:    h.tokens,
+		UserSync:  h.sync,
+		TxChecker: h.txChecker,
 	})
 	return h
 }
@@ -320,17 +419,22 @@ func TestSignupSuccessDuplicateAndWeakPassword(t *testing.T) {
 	ctx := context.Background()
 
 	// Weak password rejected before touching store
-	if _, _, err := h.svc.Signup(ctx, SignupRequest{Email: "a@example.com", Password: "short"}, "dev-1"); err == nil {
+	if _, err := h.svc.Signup(ctx, SignupRequest{Email: "a@example.com", Password: "short"}, "dev-1"); err == nil {
 		t.Fatal("expected error for weak password")
 	}
 
-	// Valid signup commits atomically, stores device_id/tx, and fires OnUserCreated sync
-	user, deviceID, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!", Tx: "tx-123"}, "dev-1")
+	// Valid signup commits atomically, stores device_id/tx/poll_token, and fires OnUserCreated sync
+	signupRes, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!", Tx: "tx-123"}, "dev-1")
 	if err != nil {
 		t.Fatalf("Signup failed: %v", err)
 	}
+	user := signupRes.User
+	deviceID := signupRes.DeviceID
 	if deviceID != "dev-1" {
 		t.Fatalf("expected deviceID dev-1, got %q", deviceID)
+	}
+	if signupRes.PollToken == "" {
+		t.Fatal("expected non-empty poll_token on signup")
 	}
 	if !strings.Contains(h.txStore.lastEmailSent.Text, "tx=tx-123") {
 		t.Fatalf("expected tx query param in verification email, got %q", h.txStore.lastEmailSent.Text)
@@ -343,7 +447,7 @@ func TestSignupSuccessDuplicateAndWeakPassword(t *testing.T) {
 	}
 
 	// Duplicate email returns ErrUserExists
-	if _, _, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!"}, "dev-1"); !errors.Is(err, ErrUserExists) {
+	if _, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!"}, "dev-1"); !errors.Is(err, ErrUserExists) {
 		t.Fatalf("expected ErrUserExists, got %v", err)
 	}
 }
@@ -525,58 +629,165 @@ func TestVerifyEmailAutoLoginAndTxPreservation(t *testing.T) {
 		return strings.TrimSpace(rest)
 	}
 
-	t.Run("matching device auto-signs in and returns tx", func(t *testing.T) {
+	t.Run("matching device auto-signs in, preserves keep_active and tx, and marks poll already_claimed", func(t *testing.T) {
 		h := newTestHarness()
 		ctx := context.Background()
 
-		user, devID, err := h.svc.Signup(ctx, SignupRequest{
-			Email:    "same-dev@example.com",
-			Password: "StrongPassword123!",
-			Tx:       "oidc-tx-1",
+		signupRes, err := h.svc.Signup(ctx, SignupRequest{
+			Email:      "same-dev@example.com",
+			Password:   "StrongPassword123!",
+			Tx:         "oidc-tx-1",
+			KeepActive: true,
 		}, "browser-dev-1")
 		if err != nil {
 			t.Fatalf("Signup failed: %v", err)
 		}
 
 		rawToken := extractToken(t, h.txStore.lastEmailSent.Text)
-		res, err := h.svc.VerifyEmail(ctx, rawToken, devID, "1.2.3.4", "ua")
+		res, err := h.svc.VerifyEmail(ctx, rawToken, signupRes.DeviceID, "1.2.3.4", "ua")
 		if err != nil {
 			t.Fatalf("VerifyEmail failed: %v", err)
 		}
-		if !res.Verified || res.EmailChange || res.Tx != "oidc-tx-1" {
+		if !res.Verified || res.EmailChange || res.Tx != "oidc-tx-1" || !res.KeepActive {
 			t.Fatalf("unexpected verify result: %+v", res)
 		}
-		if res.Login == nil || res.Login.Tokens == nil || res.Login.User.ID != user.ID {
+		if res.Login == nil || res.Login.Tokens == nil || res.Login.User.ID != signupRes.User.ID {
 			t.Fatalf("expected auto-login session tokens on matching device, got %+v", res.Login)
 		}
 		if h.sessions.createdCount != 1 {
 			t.Fatalf("expected 1 session created, got %d", h.sessions.createdCount)
 		}
+
+		// Second verify within idempotency window succeeds gracefully without creating another session
+		res2, err := h.svc.VerifyEmail(ctx, rawToken, signupRes.DeviceID, "1.2.3.4", "ua")
+		if err != nil || !res2.Verified || !res2.AlreadyVerified || res2.Login != nil {
+			t.Fatalf("expected graceful already_verified on repeat verify, got res=%+v err=%v", res2, err)
+		}
+
+		// Original tab poll sees already_claimed and does not create a second session
+		pollRes, err := h.svc.CheckAndClaimEmailVerification(ctx, signupRes.PollToken, signupRes.DeviceID, "1.2.3.4", "ua")
+		if err != nil || pollRes.Status != "already_claimed" || pollRes.Login != nil {
+			t.Fatalf("expected already_claimed, got res=%+v err=%v", pollRes, err)
+		}
+		if h.sessions.createdCount != 1 {
+			t.Fatalf("expected still 1 session created, got %d", h.sessions.createdCount)
+		}
 	})
 
-	t.Run("different device verifies without auto-login and keeps tx", func(t *testing.T) {
+	t.Run("cross-device verify lets original tab poll and claim session once", func(t *testing.T) {
 		h := newTestHarness()
 		ctx := context.Background()
 
-		_, _, err := h.svc.Signup(ctx, SignupRequest{
-			Email:    "other-dev@example.com",
-			Password: "StrongPassword123!",
-			Tx:       "oidc-tx-2",
+		signupRes, err := h.svc.Signup(ctx, SignupRequest{
+			Email:      "other-dev@example.com",
+			Password:   "StrongPassword123!",
+			Tx:         "oidc-tx-2",
+			KeepActive: true,
 		}, "laptop-dev")
 		if err != nil {
 			t.Fatalf("Signup failed: %v", err)
 		}
 
+		// Before verification, original tab poll returns pending
+		pending, err := h.svc.CheckAndClaimEmailVerification(ctx, signupRes.PollToken, "laptop-dev", "1.2.3.4", "desktop")
+		if err != nil || pending.Status != "pending" || pending.Login != nil {
+			t.Fatalf("expected pending before verify, got res=%+v err=%v", pending, err)
+		}
+
+		// Wrong device cannot poll
+		if _, err := h.svc.CheckAndClaimEmailVerification(ctx, signupRes.PollToken, "attacker-dev", "9.9.9.9", "evil"); !errors.Is(err, tokens.ErrTokenInvalid) {
+			t.Fatalf("expected ErrTokenInvalid for wrong device poll, got %v", err)
+		}
+
+		// Phone verifies without auto-login
 		rawToken := extractToken(t, h.txStore.lastEmailSent.Text)
 		res, err := h.svc.VerifyEmail(ctx, rawToken, "phone-dev", "5.6.7.8", "mobile")
 		if err != nil {
 			t.Fatalf("VerifyEmail failed: %v", err)
 		}
-		if !res.Verified || res.EmailChange || res.Tx != "oidc-tx-2" {
+		if !res.Verified || res.EmailChange || res.Tx != "oidc-tx-2" || !res.KeepActive {
 			t.Fatalf("unexpected verify result: %+v", res)
 		}
 		if res.Login != nil || h.sessions.createdCount != 0 {
 			t.Fatalf("expected no auto-login on different device, got login=%+v sessions=%d", res.Login, h.sessions.createdCount)
+		}
+
+		// Original laptop tab polls and claims the session
+		claimed, err := h.svc.CheckAndClaimEmailVerification(ctx, signupRes.PollToken, "laptop-dev", "1.2.3.4", "desktop")
+		if err != nil {
+			t.Fatalf("CheckAndClaimEmailVerification failed: %v", err)
+		}
+		if claimed.Status != "verified" || claimed.Tx != "oidc-tx-2" || !claimed.KeepActive {
+			t.Fatalf("unexpected claim result: %+v", claimed)
+		}
+		if claimed.Login == nil || claimed.Login.Tokens == nil || claimed.Login.User.ID != signupRes.User.ID {
+			t.Fatalf("expected session tokens on original tab claim, got %+v", claimed.Login)
+		}
+		if h.sessions.createdCount != 1 {
+			t.Fatalf("expected 1 session created, got %d", h.sessions.createdCount)
+		}
+
+		// Second poll cannot claim again
+		again, err := h.svc.CheckAndClaimEmailVerification(ctx, signupRes.PollToken, "laptop-dev", "1.2.3.4", "desktop")
+		if err != nil || again.Status != "already_claimed" || again.Login != nil {
+			t.Fatalf("expected already_claimed on second poll, got res=%+v err=%v", again, err)
+		}
+	})
+
+	t.Run("expired OIDC tx is cleared and flagged instead of redirecting to error", func(t *testing.T) {
+		h := newTestHarness()
+		h.txChecker.active = map[string]bool{"expired-tx": false}
+		ctx := context.Background()
+
+		signupRes, err := h.svc.Signup(ctx, SignupRequest{
+			Email:    "expired-tx@example.com",
+			Password: "StrongPassword123!",
+			Tx:       "expired-tx",
+		}, "dev-1")
+		if err != nil {
+			t.Fatalf("Signup failed: %v", err)
+		}
+
+		rawToken := extractToken(t, h.txStore.lastEmailSent.Text)
+		res, err := h.svc.VerifyEmail(ctx, rawToken, signupRes.DeviceID, "1.2.3.4", "ua")
+		if err != nil {
+			t.Fatalf("VerifyEmail failed: %v", err)
+		}
+		if res.Tx != "" || !res.TxExpired {
+			t.Fatalf("expected Tx cleared and TxExpired=true, got tx=%q txExpired=%v", res.Tx, res.TxExpired)
+		}
+	})
+
+	t.Run("public resend without poll_token does not bind device_id or issue poll_token", func(t *testing.T) {
+		h := newTestHarness()
+		ctx := context.Background()
+
+		signupRes, err := h.svc.Signup(ctx, SignupRequest{
+			Email:      "resend@example.com",
+			Password:   "StrongPassword123!",
+			Tx:         "oidc-tx-3",
+			KeepActive: true,
+		}, "victim-dev")
+		if err != nil {
+			t.Fatalf("Signup failed: %v", err)
+		}
+
+		// Unauthenticated resend from attacker device: no poll_token returned, no auto-login
+		attackerPoll, err := h.svc.ResendVerification(ctx, "resend@example.com", "attacker-dev", "oidc-tx-3", true, "")
+		if err != nil {
+			t.Fatalf("ResendVerification failed: %v", err)
+		}
+		if attackerPoll != "" {
+			t.Fatalf("expected empty poll_token on unauthenticated resend, got %q", attackerPoll)
+		}
+
+		// Resend with valid poll_token from originating device rotates poll_token
+		newPoll, err := h.svc.ResendVerification(ctx, "resend@example.com", "victim-dev", "oidc-tx-3", true, signupRes.PollToken)
+		if err != nil {
+			t.Fatalf("ResendVerification with valid poll_token failed: %v", err)
+		}
+		if newPoll == "" || newPoll == signupRes.PollToken {
+			t.Fatalf("expected fresh poll_token on authenticated resend, got %q", newPoll)
 		}
 	})
 }

@@ -45,17 +45,20 @@ func (h *Handler) Signup(c *gin.Context) {
 	}
 
 	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
-	user, deviceID, err := h.service.Signup(c.Request.Context(), req, deviceID)
+	result, err := h.service.Signup(c.Request.Context(), req, deviceID)
 	if err != nil {
 		h.handleError(c, err)
 		return
 	}
 
-	if deviceID != "" {
-		SetDeviceCookie(c, h.cfg, deviceID)
+	if result.DeviceID != "" {
+		SetDeviceCookie(c, h.cfg, result.DeviceID)
 	}
 
-	httpx.Respond(c, http.StatusCreated, AuthResponse{User: mapUser(user)})
+	httpx.Respond(c, http.StatusCreated, AuthResponse{
+		User:      mapUser(result.User),
+		PollToken: result.PollToken,
+	})
 }
 
 // Login authenticates a user
@@ -776,18 +779,24 @@ func (h *Handler) EmailVerify(c *gin.Context) {
 		return
 	}
 
+	keepActive := res.KeepActive || req.KeepActive
 	resp := gin.H{
-		"verified":     res.Verified,
-		"email_change": res.EmailChange,
-		"signed_in":    false,
+		"verified":         res.Verified,
+		"already_verified": res.AlreadyVerified,
+		"email_change":     res.EmailChange,
+		"signed_in":        false,
+		"keep_active":      keepActive,
 	}
 	if res.Tx != "" {
 		resp["tx"] = res.Tx
 	}
+	if res.TxExpired {
+		resp["tx_expired"] = true
+	}
 
 	if res.Login != nil {
 		if res.Login.Tokens != nil && res.Login.DeviceID != "" {
-			h.applyLoginCookies(c, res.Login, req.KeepActive)
+			h.applyLoginCookies(c, res.Login, keepActive)
 			resp["signed_in"] = true
 			if res.Login.User != nil {
 				resp["user_id"] = res.Login.User.ID.String()
@@ -817,6 +826,65 @@ func (h *Handler) EmailVerify(c *gin.Context) {
 	httpx.Respond(c, http.StatusOK, resp)
 }
 
+// EmailVerificationStatus polls and atomically claims a verified email session from the originating browser tab.
+func (h *Handler) EmailVerificationStatus(c *gin.Context) {
+	var req EmailVerificationStatusRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	cookieDeviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	res, err := h.service.CheckAndClaimEmailVerification(c.Request.Context(), req.PollToken, cookieDeviceID, c.ClientIP(), c.GetHeader("User-Agent"))
+	if err != nil {
+		h.handleError(c, err)
+		return
+	}
+
+	resp := gin.H{
+		"status":      res.Status,
+		"signed_in":   false,
+		"keep_active": res.KeepActive,
+	}
+	if res.Tx != "" {
+		resp["tx"] = res.Tx
+	}
+	if res.TxExpired {
+		resp["tx_expired"] = true
+	}
+
+	if res.Login != nil {
+		if res.Login.Tokens != nil && res.Login.DeviceID != "" {
+			h.applyLoginCookies(c, res.Login, res.KeepActive)
+			resp["signed_in"] = true
+			if res.Login.User != nil {
+				resp["user_id"] = res.Login.User.ID.String()
+			}
+		} else if res.Login.DeviceID != "" {
+			SetDeviceCookie(c, h.cfg, res.Login.DeviceID)
+		}
+		if res.Login.User != nil {
+			resp["user"] = mapUser(res.Login.User)
+			uid := res.Login.User.ID
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: &uid,
+				Action:      audit.ActionLoginSuccess,
+				Status:      audit.StatusSuccess,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+				Metadata:    map[string]any{"via": "email_verify_poll", "mfa_required": res.Login.MFARequired},
+			})
+		}
+		if res.Login.MFARequired {
+			resp["mfa_required"] = true
+			resp["mfa_token"] = res.Login.MFAToken
+			resp["mfa_methods"] = res.Login.MFAMethods
+		}
+	}
+
+	httpx.Respond(c, http.StatusOK, resp)
+}
+
 // EmailResend resends the verification email
 // @Summary      Resend verification email
 // @Description  Resend the email verification link to the user
@@ -834,8 +902,12 @@ func (h *Handler) EmailResend(c *gin.Context) {
 	}
 
 	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
-	_ = h.service.ResendVerification(c.Request.Context(), req.Email, deviceID, req.Tx)
-	httpx.Respond(c, http.StatusOK, gin.H{"sent": true})
+	newPollToken, _ := h.service.ResendVerification(c.Request.Context(), req.Email, deviceID, req.Tx, req.KeepActive, req.PollToken)
+	resp := gin.H{"sent": true}
+	if newPollToken != "" {
+		resp["poll_token"] = newPollToken
+	}
+	httpx.Respond(c, http.StatusOK, resp)
 }
 
 // EmailUpdate updates the user email

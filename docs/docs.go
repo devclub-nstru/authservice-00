@@ -4070,6 +4070,9 @@ const docTemplate = `{
                 "mfa_token": {
                     "type": "string"
                 },
+                "poll_token": {
+                    "type": "string"
+                },
                 "user": {
                     "$ref": "#/definitions/auth.UserResponse"
                 }
@@ -4105,6 +4108,12 @@ const docTemplate = `{
             ],
             "properties": {
                 "email": {
+                    "type": "string"
+                },
+                "keep_active": {
+                    "type": "boolean"
+                },
+                "poll_token": {
                     "type": "string"
                 },
                 "tx": {
@@ -4241,6 +4250,9 @@ const docTemplate = `{
             "properties": {
                 "email": {
                     "type": "string"
+                },
+                "keep_active": {
+                    "type": "boolean"
                 },
                 "name": {
                     "type": "string"

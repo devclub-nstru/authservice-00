@@ -32,6 +32,8 @@ definitions:
         type: boolean
       mfa_token:
         type: string
+      poll_token:
+        type: string
       user:
         $ref: '#/definitions/auth.UserResponse'
     type: object
@@ -53,6 +55,10 @@ definitions:
   auth.EmailResendRequest:
     properties:
       email:
+        type: string
+      keep_active:
+        type: boolean
+      poll_token:
         type: string
       tx:
         type: string
@@ -143,6 +149,8 @@ definitions:
     properties:
       email:
         type: string
+      keep_active:
+        type: boolean
       name:
         type: string
       password:

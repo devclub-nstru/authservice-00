@@ -83,6 +83,12 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 		rl.FailureRateLimit("rl:emailverify:fail:ip", cfg.IPFailureRateLimitPerWindow, 10*time.Minute, middleware.IsAuthFailure,
 			middleware.ExtractIP()),
 		handler.EmailVerify)
+	group.POST("/email/verification-status",
+		middleware.CSRFOriginCheck(cfg),
+		rl.RateLimit("rl:emailstatus:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
+		rl.FailureRateLimit("rl:emailstatus:fail:ip", cfg.IPFailureRateLimitPerWindow, 10*time.Minute, middleware.IsAuthFailure,
+			middleware.ExtractIP()),
+		handler.EmailVerificationStatus)
 
 	authed := r.Group("/auth")
 	authed.Use(middleware.RequireSession(cfg, sessionsService, rl))

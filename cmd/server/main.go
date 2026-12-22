@@ -108,6 +108,7 @@ func main() {
 		ClientConnections: clientsRepo,
 		OIDCTokens:        oidcRepo,
 		UserSync:          rbacService,
+		TxChecker:         oidcRepo,
 	})
 	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo, asynqClient)
 	if err != nil {

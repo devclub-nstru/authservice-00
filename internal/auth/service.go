@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
@@ -25,8 +24,10 @@ import (
 )
 
 const (
-	emailVerificationTTL = 24 * time.Hour
-	passwordResetTTL     = 30 * time.Minute
+	emailVerificationTTL               = 24 * time.Hour
+	emailVerificationClaimWindow       = 15 * time.Minute
+	emailVerificationIdempotencyWindow = 2 * time.Minute
+	passwordResetTTL                   = 30 * time.Minute
 )
 
 var (
@@ -52,10 +53,10 @@ type UserStore interface {
 }
 
 type AuthTxStore interface {
-	CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyHash string, verifyExpires time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) (*users.User, error)
+	CreateUserWithVerification(ctx context.Context, params users.CreateUserParams, verifyParams tokens.CreateEmailVerificationParams, emailPayload email.TaskPayload) (*users.User, error)
 	CreatePasswordResetWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
 	StageEmailChangeWithEmail(ctx context.Context, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time, emailPayload email.TaskPayload) error
-	CreateEmailVerificationWithEmail(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time, deviceID *string, txID *string, emailPayload email.TaskPayload) error
+	CreateEmailVerificationWithEmail(ctx context.Context, verifyParams tokens.CreateEmailVerificationParams, emailPayload email.TaskPayload) error
 }
 
 type SessionManager interface {
@@ -67,8 +68,14 @@ type SessionManager interface {
 }
 
 type TokenStore interface {
-	ConsumeEmailVerification(ctx context.Context, tokenHash string) (*tokens.EmailVerificationToken, error)
+	ConsumeEmailVerification(ctx context.Context, tokenHash string, cookieDeviceID string, idempotencyWindow time.Duration) (*tokens.EmailVerificationToken, error)
+	PollAndClaimEmailVerification(ctx context.Context, pollTokenHash string, cookieDeviceID string, claimWindow time.Duration) (*tokens.EmailVerificationPollResult, error)
+	ValidatePollToken(ctx context.Context, pollTokenHash string, userID uuid.UUID, cookieDeviceID string, claimWindow time.Duration) (bool, error)
 	ConsumePasswordReset(ctx context.Context, tokenHash string) (uuid.UUID, error)
+}
+
+type TxChecker interface {
+	IsTransactionActive(ctx context.Context, txID string) bool
 }
 
 type MFAService interface {
@@ -89,6 +96,7 @@ type Deps struct {
 	ClientConnections ClientConnectionStore
 	OIDCTokens        OIDCTokenRevoker
 	UserSync          UserIdentitySync
+	TxChecker         TxChecker
 }
 
 type Service struct {
@@ -102,6 +110,7 @@ type Service struct {
 	clientConnections ClientConnectionStore
 	oidcTokens        OIDCTokenRevoker
 	userSync          UserIdentitySync
+	txChecker         TxChecker
 }
 
 type UserIdentitySync interface {
@@ -140,11 +149,28 @@ type LoginResult struct {
 	DeviceID    string
 }
 
+type SignupResult struct {
+	User      *users.User
+	DeviceID  string
+	PollToken string
+}
+
 type VerifyEmailResult struct {
-	Verified    bool
-	EmailChange bool
-	Tx          string
-	Login       *LoginResult
+	Verified        bool
+	AlreadyVerified bool
+	EmailChange     bool
+	Tx              string
+	TxExpired       bool
+	KeepActive      bool
+	Login           *LoginResult
+}
+
+type VerificationStatusResult struct {
+	Status     string // "pending", "verified", "already_claimed", "expired"
+	Tx         string
+	TxExpired  bool
+	KeepActive bool
+	Login      *LoginResult
 }
 
 func NewService(deps Deps) *Service {
@@ -159,6 +185,7 @@ func NewService(deps Deps) *Service {
 		clientConnections: deps.ClientConnections,
 		oidcTokens:        deps.OIDCTokens,
 		userSync:          deps.UserSync,
+		txChecker:         deps.TxChecker,
 	}
 }
 
@@ -211,32 +238,39 @@ func (s *Service) DisconnectClient(ctx context.Context, userID uuid.UUID, client
 	return s.clientConnections.RemoveMember(ctx, clientID, userID)
 }
 
-func (s *Service) Signup(ctx context.Context, req SignupRequest, deviceID string) (*users.User, string, error) {
+func (s *Service) Signup(ctx context.Context, req SignupRequest, deviceID string) (*SignupResult, error) {
 	if err := security.ValidatePassword(req.Password); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if _, err := s.usersRepo.FindByEmail(ctx, req.Email); err == nil {
-		return nil, "", ErrUserExists
+		return nil, ErrUserExists
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, "", err
+		return nil, err
 	}
 
 	deviceID, err := s.ensureDeviceID(deviceID)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	passwordHash, err := security.HashPassword(req.Password, s.cfg.BcryptCost)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	verifyToken, err := security.GenerateToken(32)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	verifyHash := security.HashToken(verifyToken)
 	verifyExpires := time.Now().Add(emailVerificationTTL)
+
+	pollToken, err := security.GenerateToken(32)
+	if err != nil {
+		return nil, err
+	}
+	pollHash := security.HashToken(pollToken)
+
 	txClean := strings.TrimSpace(req.Tx)
 	verifyURL := s.buildVerifyEmailURL(verifyToken, txClean)
 	emailPayload := email.TaskPayload{
@@ -264,9 +298,16 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest, deviceID string
 		PasswordHash:    &passwordHash,
 		PasswordEnabled: true,
 		Name:            name,
-	}, verifyHash, verifyExpires, deviceIDPtr, txIDPtr, emailPayload)
+	}, tokens.CreateEmailVerificationParams{
+		TokenHash:     verifyHash,
+		ExpiresAt:     verifyExpires,
+		DeviceID:      deviceIDPtr,
+		TxID:          txIDPtr,
+		KeepActive:    req.KeepActive,
+		PollTokenHash: &pollHash,
+	}, emailPayload)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	if s.userSync != nil {
@@ -275,7 +316,11 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest, deviceID string
 		}
 	}
 
-	return user, deviceID, nil
+	return &SignupResult{
+		User:      user,
+		DeviceID:  deviceID,
+		PollToken: pollToken,
+	}, nil
 }
 
 func (s *Service) Login(ctx context.Context, req LoginRequest, deviceID string, ipAddress string, userAgent string) (*LoginResult, error) {
@@ -521,7 +566,7 @@ func (s *Service) SetPassword(ctx context.Context, userID uuid.UUID, password st
 
 func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID string, ipAddress string, userAgent string) (*VerifyEmailResult, error) {
 	hash := security.HashToken(token)
-	consumed, err := s.tokensRepo.ConsumeEmailVerification(ctx, hash)
+	consumed, err := s.tokensRepo.ConsumeEmailVerification(ctx, hash, cookieDeviceID, emailVerificationIdempotencyWindow)
 	if err != nil {
 		return nil, err
 	}
@@ -541,19 +586,24 @@ func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID 
 		return &VerifyEmailResult{Verified: true, EmailChange: true}, nil
 	}
 
+	res := &VerifyEmailResult{
+		Verified:        true,
+		AlreadyVerified: consumed.AlreadyVerified,
+		KeepActive:      consumed.KeepActive,
+	}
+	res.Tx, res.TxExpired = s.resolveActiveTx(ctx, consumed.TxID)
+
+	if consumed.AlreadyVerified {
+		return res, nil
+	}
+
 	if err := s.usersRepo.VerifyEmail(ctx, consumed.UserID); err != nil {
 		return nil, err
 	}
 
-	res := &VerifyEmailResult{Verified: true}
-	if consumed.TxID != nil {
-		res.Tx = *consumed.TxID
-	}
-
-	// Only auto-sign in when the verification link is opened in the same browser
-	// that initiated signup/resend (matching HttpOnly kael_device_id cookie).
-	if consumed.DeviceID != nil && *consumed.DeviceID != "" && cookieDeviceID != "" &&
-		subtle.ConstantTimeCompare([]byte(*consumed.DeviceID), []byte(cookieDeviceID)) == 1 {
+	// Only auto-sign in when this link tab atomically claimed the token on the same browser
+	// that initiated signup (matching HttpOnly kael_device_id cookie).
+	if consumed.ClaimedByCaller && cookieDeviceID != "" {
 		user, err := s.usersRepo.FindByID(ctx, consumed.UserID)
 		if err == nil && user != nil {
 			user.EmailVerified = true
@@ -566,15 +616,60 @@ func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID 
 	return res, nil
 }
 
-func (s *Service) ResendVerification(ctx context.Context, emailAddr string, deviceID string, txID string) error {
+func (s *Service) CheckAndClaimEmailVerification(ctx context.Context, pollToken string, cookieDeviceID string, ipAddress string, userAgent string) (*VerificationStatusResult, error) {
+	if strings.TrimSpace(pollToken) == "" || cookieDeviceID == "" {
+		return nil, tokens.ErrTokenInvalid
+	}
+	pollHash := security.HashToken(pollToken)
+	pollRes, err := s.tokensRepo.PollAndClaimEmailVerification(ctx, pollHash, cookieDeviceID, emailVerificationClaimWindow)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &VerificationStatusResult{
+		Status:     pollRes.Status,
+		KeepActive: pollRes.KeepActive,
+	}
+	if pollRes.Status != "verified" {
+		return res, nil
+	}
+
+	res.Tx, res.TxExpired = s.resolveActiveTx(ctx, pollRes.TxID)
+
+	user, err := s.usersRepo.FindByID(ctx, pollRes.UserID)
+	if err != nil {
+		return nil, err
+	}
+	user.EmailVerified = true
+	loginResult, err := s.CompleteLogin(ctx, user, cookieDeviceID, ipAddress, userAgent)
+	if err != nil {
+		return nil, err
+	}
+	res.Login = loginResult
+	return res, nil
+}
+
+func (s *Service) ResendVerification(ctx context.Context, emailAddr string, deviceID string, txID string, keepActive bool, existingPollToken string) (string, error) {
 	user, err := s.usersRepo.FindByEmail(ctx, emailAddr)
 	if err != nil {
-		return nil
+		return "", nil
 	}
 	if user.EmailVerified {
-		return nil
+		return "", nil
 	}
-	return s.sendVerificationEmail(ctx, user, deviceID, txID)
+
+	// Security: only bind device_id + issue a new poll_token when the caller proves
+	// possession of an active, device-matching poll_token from signup. Public unauthenticated
+	// resends still verify the email but cannot claim passwordless auto-login.
+	bindDevice := false
+	if existingPollToken != "" && deviceID != "" {
+		ok, err := s.tokensRepo.ValidatePollToken(ctx, security.HashToken(existingPollToken), user.ID, deviceID, emailVerificationClaimWindow)
+		if err == nil && ok {
+			bindDevice = true
+		}
+	}
+
+	return s.sendVerificationEmail(ctx, user, deviceID, txID, keepActive, bindDevice)
 }
 
 func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr string) error {
@@ -605,10 +700,10 @@ func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr s
 	})
 }
 
-func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User, deviceID string, txID string) error {
+func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User, deviceID string, txID string, keepActive bool, bindDevice bool) (string, error) {
 	verifyToken, err := security.GenerateToken(32)
 	if err != nil {
-		return err
+		return "", err
 	}
 	hash := security.HashToken(verifyToken)
 	expires := time.Now().Add(emailVerificationTTL)
@@ -616,19 +711,54 @@ func (s *Service) sendVerificationEmail(ctx context.Context, user *users.User, d
 	verifyURL := s.buildVerifyEmailURL(verifyToken, txClean)
 
 	var deviceIDPtr *string
-	if deviceID != "" {
+	var pollToken string
+	var pollHashPtr *string
+	if bindDevice && deviceID != "" {
 		deviceIDPtr = &deviceID
+		pt, err := security.GenerateToken(32)
+		if err != nil {
+			return "", err
+		}
+		pollToken = pt
+		ph := security.HashToken(pt)
+		pollHashPtr = &ph
 	}
 	var txIDPtr *string
 	if txClean != "" {
 		txIDPtr = &txClean
 	}
 
-	return s.txStore.CreateEmailVerificationWithEmail(ctx, user.ID, hash, expires, deviceIDPtr, txIDPtr, email.TaskPayload{
+	err = s.txStore.CreateEmailVerificationWithEmail(ctx, tokens.CreateEmailVerificationParams{
+		UserID:        user.ID,
+		TokenHash:     hash,
+		ExpiresAt:     expires,
+		DeviceID:      deviceIDPtr,
+		TxID:          txIDPtr,
+		KeepActive:    keepActive,
+		PollTokenHash: pollHashPtr,
+	}, email.TaskPayload{
 		To:      user.Email,
 		Subject: "Verify your email",
 		Text:    fmt.Sprintf("Verify your email: %s", verifyURL),
 	})
+	if err != nil {
+		return "", err
+	}
+	return pollToken, nil
+}
+
+func (s *Service) resolveActiveTx(ctx context.Context, txID *string) (string, bool) {
+	if txID == nil || strings.TrimSpace(*txID) == "" {
+		return "", false
+	}
+	clean := strings.TrimSpace(*txID)
+	if s.txChecker == nil {
+		return clean, false
+	}
+	if !s.txChecker.IsTransactionActive(ctx, clean) {
+		return "", true
+	}
+	return clean, false
 }
 
 func (s *Service) buildVerifyEmailURL(verifyToken string, txID string) string {

@@ -288,6 +288,19 @@ func (r *Repository) FindTransactionByID(ctx context.Context, id uuid.UUID) (*OI
 	return tx, nil
 }
 
+// IsTransactionActive reports whether txID refers to a pending, unexpired OIDC authorization transaction.
+func (r *Repository) IsTransactionActive(ctx context.Context, txID string) bool {
+	parsed, err := uuid.Parse(txID)
+	if err != nil {
+		return false
+	}
+	tx, err := r.FindTransactionByID(ctx, parsed)
+	if err != nil {
+		return false
+	}
+	return tx.Status == "pending" && time.Now().Before(tx.ExpiresAt)
+}
+
 func (r *Repository) UpdateTransactionUserID(ctx context.Context, id uuid.UUID, userID uuid.UUID) error {
 	_, err := r.db.Exec(ctx,
 		`UPDATE oidc_authorization_transactions SET user_id = $2 WHERE id = $1`,

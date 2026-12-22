@@ -8,10 +8,11 @@ import (
 )
 
 type SignupRequest struct {
-	Email    string `json:"email" binding:"required,email"`
-	Password string `json:"password" binding:"required,min=8"`
-	Name     string `json:"name" binding:"omitempty"`
-	Tx       string `json:"tx" binding:"omitempty"`
+	Email      string `json:"email" binding:"required,email"`
+	Password   string `json:"password" binding:"required,min=8"`
+	Name       string `json:"name" binding:"omitempty"`
+	Tx         string `json:"tx" binding:"omitempty"`
+	KeepActive bool   `json:"keep_active" binding:"omitempty"`
 }
 
 type LoginRequest struct {
@@ -44,8 +45,14 @@ type EmailVerifyRequest struct {
 }
 
 type EmailResendRequest struct {
-	Email string `json:"email" binding:"required,email"`
-	Tx    string `json:"tx" binding:"omitempty"`
+	Email      string `json:"email" binding:"required,email"`
+	Tx         string `json:"tx" binding:"omitempty"`
+	KeepActive bool   `json:"keep_active" binding:"omitempty"`
+	PollToken  string `json:"poll_token" binding:"omitempty"`
+}
+
+type EmailVerificationStatusRequest struct {
+	PollToken string `json:"poll_token" binding:"required"`
 }
 
 type EmailUpdateRequest struct {
@@ -111,6 +118,7 @@ type AuthResponse struct {
 	MFARequired  bool         `json:"mfa_required"`
 	MFAToken     string       `json:"mfa_token,omitempty"`
 	MFAMethods   []string     `json:"mfa_methods,omitempty"`
+	PollToken    string       `json:"poll_token,omitempty"`
 	SessionToken string       `json:"-"`
 }
 
