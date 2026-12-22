@@ -261,13 +261,18 @@ func (h *Handler) Token(c *gin.Context) {
 			req.ClientSecret = secret
 		}
 	}
+	if h.checkClientAuthFailLimit(c) {
+		return
+	}
 	if req.ClientID == "" {
+		h.recordClientAuthFailure(c)
 		respondOAuth2Error(c, http.StatusUnauthorized, "invalid_client", "client_id is required")
 		return
 	}
 
 	client, err := h.service.AuthenticateClient(c.Request.Context(), req.ClientID, req.ClientSecret)
 	if err != nil {
+		h.recordClientAuthFailure(c)
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
@@ -347,9 +352,13 @@ func (h *Handler) Revoke(c *gin.Context) {
 		return
 	}
 
+	if h.checkClientAuthFailLimit(c) {
+		return
+	}
 	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
 	client, err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret)
 	if err != nil {
+		h.recordClientAuthFailure(c)
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
@@ -526,9 +535,13 @@ func (h *Handler) Introspect(c *gin.Context) {
 		return
 	}
 
+	if h.checkClientAuthFailLimit(c) {
+		return
+	}
 	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
 	client, err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret)
 	if err != nil {
+		h.recordClientAuthFailure(c)
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
@@ -563,6 +576,29 @@ func (h *Handler) resolveSession(c *gin.Context) (uuid.UUID, uuid.UUID, error) {
 	}
 
 	return session.UserID, session.ID, nil
+}
+
+const (
+	oidcClientFailBucketName = "rl:oidc_client:fail:ip"
+	oidcClientFailLimit      = 20
+	oidcClientFailWindow     = time.Minute
+)
+
+func (h *Handler) checkClientAuthFailLimit(c *gin.Context) bool {
+	key := "ip:" + middleware.NormalizeIP(c.ClientIP())
+	return middleware.AbortIfDeniedOAuth2(
+		c,
+		h.rl.Peek(c.Request.Context(), oidcClientFailBucketName, key, oidcClientFailLimit, oidcClientFailWindow),
+		"too many failed client authentication attempts, please try again later",
+	)
+}
+
+func (h *Handler) recordClientAuthFailure(c *gin.Context) {
+	key := "ip:" + middleware.NormalizeIP(c.ClientIP())
+	decision := h.rl.Allow(c.Request.Context(), oidcClientFailBucketName, key, oidcClientFailLimit, oidcClientFailWindow)
+	if !decision.ServiceUnavailable {
+		middleware.WriteRateLimitHeaders(c, decision)
+	}
 }
 
 func extractClientCredentials(c *gin.Context, bodyClientID string, bodyClientSecret string) (string, string) {

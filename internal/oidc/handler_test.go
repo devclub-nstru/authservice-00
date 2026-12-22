@@ -1,0 +1,63 @@
+package oidc
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"kael/internal/middleware"
+
+	"github.com/gin-gonic/gin"
+)
+
+func TestClientAuthFailLimitTripsOnlyOnClientAuthFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rl := middleware.NewRateLimiter(nil)
+	h := &Handler{rl: rl}
+
+	makeCtx := func(ip string) (*gin.Context, *httptest.ResponseRecorder) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		req := httptest.NewRequest(http.MethodPost, "/oidc/token", nil)
+		req.RemoteAddr = ip + ":12345"
+		c.Request = req
+		return c, w
+	}
+
+	// Simulate 30 invalid_grant errors from an authenticated relying-party server.
+	// None of these call recordClientAuthFailure, so the IP must never be locked out.
+	for i := 0; i < 30; i++ {
+		c, w := makeCtx("203.0.113.10")
+		if h.checkClientAuthFailLimit(c) {
+			t.Fatalf("unexpected 429 on iteration %d for authenticated client", i)
+		}
+		h.handleOAuth2SpecError(c, ErrCodeInvalid)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 invalid_grant, got %d", w.Code)
+		}
+	}
+
+	// Simulate 20 invalid_client failures from an attacker IP.
+	for i := 0; i < oidcClientFailLimit; i++ {
+		c, _ := makeCtx("198.51.100.7")
+		if h.checkClientAuthFailLimit(c) {
+			t.Fatalf("unexpected early 429 on failure %d", i+1)
+		}
+		h.recordClientAuthFailure(c)
+	}
+
+	// The 21st attempt from the attacker IP must be blocked with 429.
+	c, w := makeCtx("198.51.100.7")
+	if !h.checkClientAuthFailLimit(c) {
+		t.Fatalf("expected attacker IP to be blocked after %d client auth failures", oidcClientFailLimit)
+	}
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d", w.Code)
+	}
+
+	// The legitimate relying-party IP remains completely unaffected.
+	rpCtx, _ := makeCtx("203.0.113.10")
+	if h.checkClientAuthFailLimit(rpCtx) {
+		t.Fatalf("expected legitimate relying-party IP to remain allowed")
+	}
+}

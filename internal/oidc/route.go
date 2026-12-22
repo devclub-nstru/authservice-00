@@ -30,12 +30,16 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, rl *mid
 	group.POST("/logout/client", middleware.CSRFOriginCheck(cfg), browserFlood, handler.LogoutClient)
 
 	// Confidential server-to-server OIDC routes:
-	// Do NOT key on unauthenticated client_id; invalid client secrets hit the IP failure bucket,
-	// while valid clients are limited post-auth by client_id inside the handler.
-	clientFailRL := rl.FailureRateLimit("rl:oidc_client:fail:ip", 20, time.Minute, middleware.IsAuthFailure, middleware.ExtractIP())
-	group.POST("/token", clientFailRL, handler.Token)
-	group.POST("/revoke", clientFailRL, handler.Revoke)
-	group.POST("/introspect", clientFailRL, handler.Introspect)
+	// - High IP flood cap protects against raw HTTP flooding without locking out
+	//   a shared relying-party server on 20 invalid authorization codes.
+	// - Tight 20/min IP failure bucket applies ONLY to invalid client authentication
+	//   (401 invalid_client), enforced inside each handler so invalid_grant / invalid_token
+	//   from an authenticated client never locks out real users behind that server IP.
+	// - Valid authenticated clients are additionally limited post-auth by client_id.
+	clientFloodRL := rl.RateLimit("rl:oidc_client:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP())
+	group.POST("/token", clientFloodRL, handler.Token)
+	group.POST("/revoke", clientFloodRL, handler.Revoke)
+	group.POST("/introspect", clientFloodRL, handler.Introspect)
 
 	// Bearer-token routes: high NAT-safe IP flood cap + failure bucket for invalid tokens
 	// (valid tokens are additionally limited by sub inside UserInfo)

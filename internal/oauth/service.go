@@ -196,10 +196,16 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 			return nil, false, err
 		}
 		if !user.EmailVerified && userInfo.EmailVerified {
-			if err := s.usersRepo.VerifyEmail(ctx, user.ID); err != nil {
+			claimed, err := s.repo.ClaimUnverifiedUser(ctx, user.ID)
+			if err != nil {
 				return nil, false, err
 			}
 			user.EmailVerified = true
+			if claimed {
+				user.PasswordHash = nil
+				user.PasswordEnabled = false
+				user.PendingEmail = nil
+			}
 		}
 		return user, false, nil
 	}
@@ -207,7 +213,7 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 	if s.cfg.OAuthAutoLink && userInfo.EmailVerified {
 		user, err := s.usersRepo.FindByEmail(ctx, userInfo.Email)
 		if err == nil {
-			_, err = s.repo.Create(ctx, Account{
+			_, claimed, err := s.repo.LinkAndClaimUnverified(ctx, Account{
 				UserID:         user.ID,
 				Provider:       userInfo.Provider,
 				ProviderUserID: userInfo.ProviderUserID,
@@ -217,11 +223,11 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 			if err != nil {
 				return nil, false, err
 			}
-			if !user.EmailVerified {
-				if err := s.usersRepo.VerifyEmail(ctx, user.ID); err != nil {
-					return nil, false, err
-				}
+			if claimed {
 				user.EmailVerified = true
+				user.PasswordHash = nil
+				user.PasswordEnabled = false
+				user.PendingEmail = nil
 			}
 			return user, false, nil
 		}
