@@ -57,6 +57,7 @@ type CallbackResult struct {
 	IPAddress     string
 	UserAgent     string
 	TransactionID string
+	KeepActive    bool
 }
 
 func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repository, redisClient *redis.Client, userCreated UserCreatedHook) *Service {
@@ -70,7 +71,7 @@ func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repositor
 	}
 }
 
-func (s *Service) StartAuth(ctx context.Context, provider string, mode string, userID *uuid.UUID, deviceID string, ipAddress string, userAgent string, txID string) (string, error) {
+func (s *Service) StartAuth(ctx context.Context, provider string, mode string, userID *uuid.UUID, deviceID string, ipAddress string, userAgent string, txID string, keepActive bool) (string, error) {
 	state, err := security.GenerateToken(16)
 	if err != nil {
 		return "", err
@@ -93,6 +94,9 @@ func (s *Service) StartAuth(ctx context.Context, provider string, mode string, u
 	}
 	if txID != "" {
 		payload["tx"] = txID
+	}
+	if keepActive {
+		payload["keep_active"] = "1"
 	}
 
 	encoded, err := json.Marshal(payload)
@@ -173,6 +177,7 @@ func (s *Service) HandleCallback(ctx context.Context, provider string, code stri
 		IPAddress:     statePayload["ip_address"],
 		UserAgent:     statePayload["user_agent"],
 		TransactionID: statePayload["tx"],
+		KeepActive:    statePayload["keep_active"] == "1",
 	}, nil
 }
 

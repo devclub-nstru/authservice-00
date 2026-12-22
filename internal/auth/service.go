@@ -132,6 +132,7 @@ type Profile struct {
 
 type LoginResult struct {
 	User        *users.User
+	SessionID   uuid.UUID
 	MFARequired bool
 	MFAToken    string
 	MFAMethods  []string
@@ -159,6 +160,10 @@ func NewService(deps Deps) *Service {
 		oidcTokens:        deps.OIDCTokens,
 		userSync:          deps.UserSync,
 	}
+}
+
+func (s *Service) GetUser(ctx context.Context, userID uuid.UUID) (*users.User, error) {
+	return s.usersRepo.FindByID(ctx, userID)
 }
 
 func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (*Profile, error) {
@@ -306,14 +311,15 @@ func (s *Service) CompleteLogin(ctx context.Context, user *users.User, deviceID 
 		return nil, mapMFAError(err)
 	}
 	if challenge == nil {
-		_, pair, err := s.sessions.Create(ctx, user.ID, deviceID, ipAddress, userAgent)
+		sess, pair, err := s.sessions.Create(ctx, user.ID, deviceID, ipAddress, userAgent)
 		if err != nil {
 			return nil, err
 		}
 		return &LoginResult{
-			User:     user,
-			Tokens:   pair,
-			DeviceID: deviceID,
+			User:      user,
+			SessionID: sess.ID,
+			Tokens:    pair,
+			DeviceID:  deviceID,
 		}, nil
 	}
 
@@ -354,15 +360,16 @@ func (s *Service) VerifyMFA(ctx context.Context, challengeToken string, factor s
 		return nil, ErrMFANotConfigured
 	}
 
-	_, pair, err := s.sessions.Create(ctx, res.UserID, res.DeviceID, res.IPAddress, res.UserAgent)
+	sess, pair, err := s.sessions.Create(ctx, res.UserID, res.DeviceID, res.IPAddress, res.UserAgent)
 	if err != nil {
 		return nil, err
 	}
 
 	return &LoginResult{
-		User:     user,
-		Tokens:   pair,
-		DeviceID: res.DeviceID,
+		User:      user,
+		SessionID: sess.ID,
+		Tokens:    pair,
+		DeviceID:  res.DeviceID,
 	}, nil
 }
 
@@ -398,9 +405,10 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string, deviceID str
 		return nil, err
 	}
 	return &LoginResult{
-		User:     user,
-		Tokens:   pair,
-		DeviceID: deviceID,
+		User:      user,
+		SessionID: session.ID,
+		Tokens:    pair,
+		DeviceID:  deviceID,
 	}, nil
 }
 

@@ -308,6 +308,227 @@ func (s *Service) Authorize(ctx context.Context, params AuthorizeParams, userID 
 	}, nil
 }
 
+// StartChooserTransaction validates OIDC authorize params, creates a pending
+// transaction without binding a user yet, and returns the redirect URL to the
+// frontend account chooser page (/oidc/choose?tx=...).
+func (s *Service) StartChooserTransaction(ctx context.Context, params AuthorizeParams) (*AuthorizeResult, error) {
+	if params.ResponseType != "code" {
+		return nil, ErrInvalidResponseType
+	}
+
+	client, err := s.clientRepo.FindByClientID(ctx, params.ClientID)
+	if err != nil {
+		return nil, ErrInvalidClient
+	}
+
+	valid, err := s.clientRepo.HasRedirectURI(ctx, client.ID, params.RedirectURI)
+	if err != nil || !valid {
+		return nil, ErrInvalidRedirectURI
+	}
+
+	if params.CodeChallenge != "" {
+		if params.CodeChallengeMethod != "S256" {
+			return nil, ErrInvalidPKCEMethod
+		}
+	} else if params.CodeChallengeMethod != "" {
+		return nil, ErrInvalidPKCEMethod
+	}
+
+	scope := params.Scope
+	if scope == "" {
+		scope = "openid profile email"
+	}
+
+	var state *string
+	if params.State != "" {
+		state = &params.State
+	}
+	var nonce *string
+	if params.Nonce != "" {
+		nonce = &params.Nonce
+	}
+	var challenge *string
+	if params.CodeChallenge != "" {
+		challenge = &params.CodeChallenge
+	}
+	var method *string
+	if params.CodeChallengeMethod != "" {
+		method = &params.CodeChallengeMethod
+	}
+
+	tx, err := s.repo.CreateTransaction(ctx, OIDCAuthorizationTransaction{
+		ClientPK:            client.ID,
+		RedirectURI:         params.RedirectURI,
+		Scope:               scope,
+		State:               state,
+		Nonce:               nonce,
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: method,
+		ResponseType:        params.ResponseType,
+		Status:              "pending",
+		ExpiresAt:           time.Now().Add(15 * time.Minute),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	chooseURL := fmt.Sprintf("%s/oidc/choose?tx=%s", s.cfg.FrontendBaseURL, tx.ID.String())
+	return &AuthorizeResult{
+		ActionRequired: "redirect_choose",
+		RedirectURI:    chooseURL,
+		TransactionID:  tx.ID.String(),
+	}, nil
+}
+
+// FindPendingTransaction returns a pending non-expired transaction by ID.
+func (s *Service) FindPendingTransaction(ctx context.Context, txID string) (*OIDCAuthorizationTransaction, error) {
+	txUUID, err := uuid.Parse(txID)
+	if err != nil {
+		return nil, ErrTransactionInvalid
+	}
+	tx, err := s.repo.FindTransactionByID(ctx, txUUID)
+	if err != nil {
+		return nil, ErrTransactionInvalid
+	}
+	if tx.Status != "pending" {
+		return nil, ErrTransactionConsumed
+	}
+	if time.Now().After(tx.ExpiresAt) {
+		_ = s.repo.UpdateTransactionStatus(ctx, tx.ID, "expired")
+		return nil, ErrTransactionExpired
+	}
+	return tx, nil
+}
+
+// GetChooserDetails builds the OIDC account chooser payload for a pending transaction,
+// evaluating client access rules for each remembered browser account without mutating invites.
+func (s *Service) GetChooserDetails(ctx context.Context, txID string, accounts []ChooserAccountItem) (*ChooserDetailsResponse, error) {
+	tx, err := s.FindPendingTransaction(ctx, txID)
+	if err != nil {
+		return nil, err
+	}
+
+	client, err := s.clientRepo.FindByID(ctx, tx.ClientPK)
+	if err != nil {
+		return nil, ErrInvalidClient
+	}
+
+	var domain *string
+	if parsed, err := url.Parse(tx.RedirectURI); err == nil && parsed.Host != "" {
+		d := parsed.Host
+		domain = &d
+	}
+
+	evaluated := make([]ChooserAccountItem, 0, len(accounts))
+	for _, acc := range accounts {
+		item := acc
+		if uid, err := uuid.Parse(acc.UserID); err == nil {
+			if u, uErr := s.usersRepo.FindByID(ctx, uid); uErr == nil {
+				item.Email = u.Email
+				item.Name = u.Name
+				item.AvatarURL = u.AvatarURL
+			}
+			allowed, aErr := s.checkUserAccess(ctx, client, uid, false)
+			item.Allowed = (aErr == nil && allowed)
+		}
+		evaluated = append(evaluated, item)
+	}
+
+	return &ChooserDetailsResponse{
+		TransactionID: tx.ID.String(),
+		Client: ConsentClientInfo{
+			ID:        client.ClientID,
+			Name:      client.Name,
+			AvatarURL: client.AvatarURL,
+			Domain:    domain,
+		},
+		AccessMode: client.AccessMode,
+		Accounts:   evaluated,
+	}, nil
+}
+
+// SelectAccountForTransaction binds the chosen (userID, sessionID) to a pending
+// OIDC transaction and either mints an authorization code immediately (if already
+// consented) or returns the frontend consent URL.
+func (s *Service) SelectAccountForTransaction(ctx context.Context, txID string, userID uuid.UUID, sessionID uuid.UUID) (*ChooserSelectResponse, error) {
+	tx, err := s.FindPendingTransaction(ctx, txID)
+	if err != nil {
+		return nil, err
+	}
+
+	client, err := s.clientRepo.FindByID(ctx, tx.ClientPK)
+	if err != nil {
+		return nil, ErrInvalidClient
+	}
+
+	allowed, err := s.checkUserAccess(ctx, client, userID, true)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		// Do not mark transaction denied so the user can pick another account.
+		return nil, ErrAccessDenied
+	}
+
+	if err := s.repo.UpdateTransactionSelection(ctx, tx.ID, userID, sessionID); err != nil {
+		return nil, err
+	}
+
+	hasConsent, _, _ := s.checkConsent(ctx, userID, client.ID, tx.Scope)
+	if hasConsent {
+		claimed, err := s.repo.UpdateTransactionStatusIfPending(ctx, tx.ID, "approved")
+		if err != nil {
+			return nil, err
+		}
+		if !claimed {
+			return nil, ErrTransactionConsumed
+		}
+
+		rawCode, err := security.GenerateToken(32)
+		if err != nil {
+			return nil, err
+		}
+		codeHash := security.HashToken(rawCode)
+
+		authCode := AuthorizationCode{
+			CodeHash:            codeHash,
+			ClientPK:            client.ID,
+			UserID:              userID,
+			SessionID:           sessionID,
+			RedirectURI:         tx.RedirectURI,
+			Scope:               tx.Scope,
+			State:               tx.State,
+			Nonce:               tx.Nonce,
+			CodeChallenge:       tx.CodeChallenge,
+			CodeChallengeMethod: tx.CodeChallengeMethod,
+			ExpiresAt:           time.Now().Add(s.cfg.OIDCCodeTTL),
+		}
+		if _, err := s.repo.CreateAuthCode(ctx, authCode); err != nil {
+			return nil, err
+		}
+
+		isMember, err := s.clientRepo.IsMember(ctx, client.ID, userID)
+		if err == nil && !isMember {
+			_, _ = s.clientRepo.AddMember(ctx, client.ID, userID, "member")
+		}
+
+		redirectURL, err := url.Parse(tx.RedirectURI)
+		if err != nil {
+			return nil, err
+		}
+		q := redirectURL.Query()
+		q.Set("code", rawCode)
+		if tx.State != nil && *tx.State != "" {
+			q.Set("state", *tx.State)
+		}
+		redirectURL.RawQuery = q.Encode()
+		return &ChooserSelectResponse{RedirectURL: redirectURL.String()}, nil
+	}
+
+	consentURL := fmt.Sprintf("%s/oidc/consent?tx=%s", s.cfg.FrontendBaseURL, tx.ID.String())
+	return &ChooserSelectResponse{RedirectURL: consentURL}, nil
+}
+
 func (s *Service) GetConsentDetails(ctx context.Context, txID string, userID uuid.UUID) (*ConsentDetailsResponse, error) {
 	txUUID, err := uuid.Parse(txID)
 	if err != nil {

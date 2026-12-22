@@ -50,6 +50,7 @@ type OIDCAuthorizationTransaction struct {
 	ID                  uuid.UUID  `json:"id"`
 	ClientPK            uuid.UUID  `json:"client_id"`
 	UserID              *uuid.UUID `json:"user_id,omitempty"`
+	SessionID           *uuid.UUID `json:"session_id,omitempty"`
 	RedirectURI         string     `json:"redirect_uri"`
 	Scope               string     `json:"scope"`
 	State               *string    `json:"state,omitempty"`
@@ -96,5 +97,31 @@ type ConsentSubmitRequest struct {
 }
 
 type ConsentSubmitResponse struct {
+	RedirectURL string `json:"redirect_url"`
+}
+
+type ChooserAccountItem struct {
+	UserID    string  `json:"user_id"`
+	Email     string  `json:"email"`
+	Name      *string `json:"name,omitempty"`
+	AvatarURL *string `json:"avatar_url,omitempty"`
+	Status    string  `json:"status"` // "active" or "signed_out"
+	IsActive  bool    `json:"is_active"`
+	Allowed   bool    `json:"allowed"`
+}
+
+type ChooserDetailsResponse struct {
+	TransactionID string               `json:"transaction_id"`
+	Client        ConsentClientInfo    `json:"client"`
+	AccessMode    string               `json:"access_mode"`
+	Accounts      []ChooserAccountItem `json:"accounts"`
+}
+
+type ChooserSelectRequest struct {
+	TransactionID string `json:"transaction_id" binding:"required"`
+	UserID        string `json:"user_id" binding:"required"`
+}
+
+type ChooserSelectResponse struct {
 	RedirectURL string `json:"redirect_url"`
 }

@@ -17,14 +17,15 @@ import (
 )
 
 type Handler struct {
-	svc   *Service
-	auth  *auth.Service
-	cfg   *config.Config
-	audit *audit.Service
+	svc      *Service
+	auth     *auth.Service
+	sessions *sessions.Service
+	cfg      *config.Config
+	audit    *audit.Service
 }
 
-func NewHandler(svc *Service, authService *auth.Service, cfg *config.Config, auditService *audit.Service) *Handler {
-	return &Handler{svc: svc, auth: authService, cfg: cfg, audit: auditService}
+func NewHandler(svc *Service, authService *auth.Service, sessionsService *sessions.Service, cfg *config.Config, auditService *audit.Service) *Handler {
+	return &Handler{svc: svc, auth: authService, sessions: sessionsService, cfg: cfg, audit: auditService}
 }
 
 // StartGoogle starts Google OAuth flow
@@ -121,8 +122,9 @@ func (h *Handler) start(c *gin.Context, provider string, mode string, userID *uu
 	ipAddress := c.ClientIP()
 	userAgent := c.GetHeader("User-Agent")
 	txID := c.Query("tx")
+	keepActive := c.Query("keep_active") == "1" || c.Query("keep_active") == "true"
 
-	url, err := h.svc.StartAuth(c.Request.Context(), provider, mode, userID, deviceID, ipAddress, userAgent, txID)
+	url, err := h.svc.StartAuth(c.Request.Context(), provider, mode, userID, deviceID, ipAddress, userAgent, txID, keepActive)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "oauth_start_failed", err.Error(), nil)
 		return
@@ -190,8 +192,38 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 		return
 	}
 
+	hasExistingActive := false
+	if result.KeepActive && h.sessions != nil && loginResult.DeviceID != "" {
+		if accessToken := sessions.ReadAccessTokenCookie(c, h.cfg); accessToken != "" {
+			if _, err := h.sessions.ValidateAccess(c.Request.Context(), accessToken, loginResult.DeviceID); err == nil {
+				hasExistingActive = true
+			}
+		}
+	}
+
 	if loginResult.Tokens != nil {
-		auth.SetAuthCookies(c, h.cfg, loginResult.Tokens, loginResult.DeviceID)
+		auth.SetDeviceCookie(c, h.cfg, loginResult.DeviceID)
+		if h.sessions != nil && loginResult.User != nil && loginResult.SessionID != uuid.Nil {
+			var entries []sessions.AccountJarEntry
+			if raw := sessions.ReadAccountsJarCookie(c, h.cfg); raw != "" {
+				if parsed, err := sessions.ParseAccountsJar(h.sessions.KeyRing(), raw, loginResult.DeviceID); err == nil {
+					entries = parsed
+				}
+			}
+			entries = sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
+				UserID:    loginResult.User.ID.String(),
+				SessionID: loginResult.SessionID.String(),
+				Email:     loginResult.User.Email,
+				Name:      loginResult.User.Name,
+				AvatarURL: loginResult.User.AvatarURL,
+			})
+			if token, err := sessions.SignAccountsJar(h.sessions.KeyRing(), loginResult.DeviceID, entries, h.cfg.AccountsCookieTTL); err == nil {
+				sessions.SetAccountsJarCookie(c, h.cfg, token)
+			}
+		}
+		if !(result.KeepActive && hasExistingActive) {
+			auth.SetAuthCookies(c, h.cfg, loginResult.Tokens, loginResult.DeviceID)
+		}
 	} else if loginResult.DeviceID != "" {
 		auth.SetDeviceCookie(c, h.cfg, loginResult.DeviceID)
 	}
@@ -207,10 +239,11 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 	})
 
 	// If this social login was initiated as part of an OIDC authorization transaction
-	// and no MFA step is required, resume /oidc/authorize directly.
+	// and no MFA step is required, complete via /oidc/choose?tx=...&select=<uid>
+	// so Account C is selected for the OIDC app without changing Kael's active dashboard account.
 	if result.TransactionID != "" && !loginResult.MFARequired && redirect {
-		resumeURL := h.cfg.APIBaseURL + "/oidc/authorize?tx=" + url.QueryEscape(result.TransactionID)
-		c.Redirect(http.StatusFound, resumeURL)
+		chooseURL := h.cfg.FrontendBaseURL + "/oidc/choose?tx=" + url.QueryEscape(result.TransactionID) + "&select=" + url.QueryEscape(uid.String())
+		c.Redirect(http.StatusFound, chooseURL)
 		return
 	}
 
@@ -219,6 +252,7 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 		"mfa_token":    loginResult.MFAToken,
 		"mfa_methods":  loginResult.MFAMethods,
 		"tx":           result.TransactionID,
+		"keep_active":  result.KeepActive,
 	}
 
 	if redirect {
@@ -269,6 +303,9 @@ func (h *Handler) renderCallback(c *gin.Context, redirect bool, errCode string, 
 			}
 			if v, ok := data["tx"].(string); ok && v != "" {
 				query.Set("tx", v)
+			}
+			if v, ok := data["keep_active"].(bool); ok && v {
+				query.Set("keep_active", "1")
 			}
 		}
 	}

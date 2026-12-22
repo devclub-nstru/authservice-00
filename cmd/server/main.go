@@ -116,8 +116,8 @@ func main() {
 	rateLimiter := middleware.NewRateLimiter(redisClient)
 	oidcHandler := oidc.NewHandler(oidcService, cfg, sessionsService, auditService, rateLimiter)
 
-	authHandler := auth.NewHandler(authService, cfg, auditService)
-	oauthHandler := oauth.NewHandler(oauthService, authService, cfg, auditService)
+	authHandler := auth.NewHandler(authService, sessionsService, cfg, auditService)
+	oauthHandler := oauth.NewHandler(oauthService, authService, sessionsService, cfg, auditService)
 	sessionsHandler := sessions.NewHandler(sessionsService, cfg)
 	mfaHandler := mfa.NewHandler(mfaService, auditService)
 

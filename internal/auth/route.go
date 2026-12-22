@@ -50,7 +50,14 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 			middleware.ExtractIP()),
 		handler.Refresh)
 
-	group.POST("/logout", middleware.RequireSession(cfg, sessionsService, rl), handler.Logout)
+	// Browser multi-account management (bound to signed kael_accounts jar + device cookie)
+	accountsFlood := rl.RateLimit("rl:accounts:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP())
+	group.GET("/accounts", accountsFlood, handler.ListAccounts)
+	group.POST("/accounts/switch", middleware.CSRFOriginCheck(cfg), accountsFlood, handler.SwitchAccount)
+	group.POST("/accounts/remove", middleware.CSRFOriginCheck(cfg), accountsFlood, handler.RemoveAccount)
+
+	group.POST("/logout", middleware.CSRFOriginCheck(cfg), accountsFlood, handler.Logout)
+	group.POST("/logout/all", middleware.CSRFOriginCheck(cfg), accountsFlood, handler.LogoutAll)
 
 	// Password Forgot & Email Resend: per-email cooldown (1/min) + hourly cap + NAT-safe IP flood cap
 	group.POST("/password/forgot",

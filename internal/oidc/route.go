@@ -24,6 +24,8 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, rl *mid
 			middleware.ExtractComposite(middleware.ExtractIP(), middleware.ExtractClientID())),
 		handler.Authorize,
 	)
+	group.GET("/choose/details", browserFlood, handler.GetChooserDetails)
+	group.POST("/choose", middleware.CSRFOriginCheck(cfg), browserFlood, handler.SubmitChooserSelection)
 	group.GET("/consent/details", browserFlood, handler.GetConsentDetails)
 	group.POST("/consent", middleware.CSRFOriginCheck(cfg), browserFlood, handler.SubmitConsent)
 	group.GET("/logout", browserFlood, handler.OIDCLogout)

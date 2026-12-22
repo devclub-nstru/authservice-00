@@ -16,13 +16,14 @@ import (
 )
 
 type Handler struct {
-	service *Service
-	cfg     *config.Config
-	audit   *audit.Service
+	service  *Service
+	sessions *sessions.Service
+	cfg      *config.Config
+	audit    *audit.Service
 }
 
-func NewHandler(service *Service, cfg *config.Config, auditService *audit.Service) *Handler {
-	return &Handler{service: service, cfg: cfg, audit: auditService}
+func NewHandler(service *Service, sessionsService *sessions.Service, cfg *config.Config, auditService *audit.Service) *Handler {
+	return &Handler{service: service, sessions: sessionsService, cfg: cfg, audit: auditService}
 }
 
 // Signup registers a new user
@@ -90,7 +91,7 @@ func (h *Handler) Login(c *gin.Context) {
 	}
 
 	if result.Tokens != nil && result.DeviceID != "" {
-		SetAuthCookies(c, h.cfg, result.Tokens, result.DeviceID)
+		h.applyLoginCookies(c, result, req.KeepActive)
 	} else if result.DeviceID != "" {
 		SetDeviceCookie(c, h.cfg, result.DeviceID)
 	}
@@ -148,7 +149,7 @@ func (h *Handler) VerifyMFA(c *gin.Context) {
 	}
 
 	if result.Tokens != nil {
-		SetAuthCookies(c, h.cfg, result.Tokens, result.DeviceID)
+		h.applyLoginCookies(c, result, req.KeepActive)
 	}
 
 	uid := result.User.ID
@@ -214,43 +215,404 @@ func (h *Handler) Refresh(c *gin.Context) {
 	}
 
 	if result.Tokens != nil {
-		SetAuthCookies(c, h.cfg, result.Tokens, result.DeviceID)
+		h.applyLoginCookies(c, result, false)
 	}
 	httpx.Respond(c, http.StatusOK, AuthResponse{User: mapUser(result.User)})
 }
 
-// Logout terminates the session
-// @Summary      Logout
-// @Description  Revoke the current session token
-// @Tags         auth
-// @Produce      json
-// @Success      200  {object}  httpx.Response{data=map[string]bool}
-// @Router       /auth/logout [post]
+// Logout terminates a single account session and auto-switches to the next active
+// signed-in account in this browser if one exists.
 func (h *Handler) Logout(c *gin.Context) {
-	userIDStr, ok1 := c.Get(ctxkeys.UserIDKey)
-	sessionIDStr, ok2 := c.Get(ctxkeys.SessionIDKey)
-	if ok1 && ok2 {
-		userID, _ := uuid.Parse(userIDStr.(string))
-		sessionID, _ := uuid.Parse(sessionIDStr.(string))
-		err := h.service.Logout(c.Request.Context(), userID, sessionID)
-		if err == nil {
+	var req LogoutRequest
+	_ = c.ShouldBindJSON(&req)
+
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	entries, activeSess := h.readJarHydrated(c, deviceID)
+
+	var targetUserID uuid.UUID
+	var targetSessionID uuid.UUID
+
+	if req.UserID != "" {
+		parsedUID, err := uuid.Parse(req.UserID)
+		if err != nil {
+			httpx.RespondError(c, http.StatusBadRequest, "invalid_user", "invalid user_id", nil)
+			return
+		}
+		for _, entry := range entries {
+			if entry.UserID == parsedUID.String() {
+				sid, err := uuid.Parse(entry.SessionID)
+				if err == nil {
+					targetUserID = parsedUID
+					targetSessionID = sid
+				}
+				break
+			}
+		}
+		if targetUserID == uuid.Nil && activeSess != nil && activeSess.UserID == parsedUID {
+			targetUserID = activeSess.UserID
+			targetSessionID = activeSess.ID
+		}
+	} else if activeSess != nil {
+		targetUserID = activeSess.UserID
+		targetSessionID = activeSess.ID
+	}
+
+	if targetUserID != uuid.Nil && targetSessionID != uuid.Nil {
+		if err := h.service.Logout(c.Request.Context(), targetUserID, targetSessionID); err == nil {
 			h.audit.Record(c.Request.Context(), audit.Event{
-				ActorUserID: &userID,
+				ActorUserID: &targetUserID,
 				Action:      audit.ActionLogout,
 				Status:      audit.StatusSuccess,
 				IPAddress:   c.ClientIP(),
 				UserAgent:   c.GetHeader("User-Agent"),
 			})
-			ClearAuthCookies(c, h.cfg)
+		}
+	}
+
+	// Only switch/clear active cookies if the signed-out account was the active one.
+	wasActive := activeSess == nil || (targetUserID != uuid.Nil && activeSess.UserID == targetUserID)
+	if !wasActive {
+		httpx.Respond(c, http.StatusOK, gin.H{
+			"logged_out":  true,
+			"switched_to": nil,
+		})
+		return
+	}
+
+	// Auto-switch to the next remaining active account in this browser, if any.
+	if h.sessions != nil && deviceID != "" {
+		for _, entry := range entries {
+			if entry.UserID == targetUserID.String() {
+				continue
+			}
+			uid, err1 := uuid.Parse(entry.UserID)
+			sid, err2 := uuid.Parse(entry.SessionID)
+			if err1 != nil || err2 != nil {
+				continue
+			}
+			_, pair, err := h.sessions.SwitchToSession(c.Request.Context(), uid, sid, deviceID)
+			if err != nil {
+				continue
+			}
+			user, err := h.service.GetUser(c.Request.Context(), uid)
+			if err != nil {
+				continue
+			}
+			SetAuthCookies(c, h.cfg, pair, deviceID)
+			updated := sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
+				UserID:    user.ID.String(),
+				SessionID: sid.String(),
+				Email:     user.Email,
+				Name:      user.Name,
+				AvatarURL: user.AvatarURL,
+			})
+			h.writeJar(c, deviceID, updated)
+			profile, pErr := h.service.GetProfile(c.Request.Context(), uid)
+			var switched UserResponse
+			if pErr == nil {
+				switched = mapProfile(profile)
+			} else {
+				switched = mapUser(user)
+			}
 			httpx.Respond(c, http.StatusOK, gin.H{
-				"logged_out": true,
+				"logged_out":  true,
+				"switched_to": switched,
 			})
 			return
 		}
 	}
 
 	ClearAuthCookies(c, h.cfg)
+	httpx.Respond(c, http.StatusOK, gin.H{
+		"logged_out":  true,
+		"switched_to": nil,
+	})
+}
+
+// LogoutAll revokes every active session remembered in this browser's account jar.
+func (h *Handler) LogoutAll(c *gin.Context) {
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	entries, activeSess := h.readJarHydrated(c, deviceID)
+
+	revoked := make(map[uuid.UUID]struct{})
+	for _, entry := range entries {
+		uid, err1 := uuid.Parse(entry.UserID)
+		sid, err2 := uuid.Parse(entry.SessionID)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		if err := h.service.Logout(c.Request.Context(), uid, sid); err == nil {
+			revoked[sid] = struct{}{}
+			u := uid
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: &u,
+				Action:      audit.ActionLogout,
+				Status:      audit.StatusSuccess,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+				Metadata:    map[string]any{"scope": "all_browser_accounts"},
+			})
+		}
+	}
+	if activeSess != nil {
+		if _, done := revoked[activeSess.ID]; !done {
+			_ = h.service.Logout(c.Request.Context(), activeSess.UserID, activeSess.ID)
+		}
+	}
+
+	ClearAuthCookies(c, h.cfg)
 	httpx.Respond(c, http.StatusOK, gin.H{"logged_out": true})
+}
+
+// ListAccounts returns all remembered accounts in this browser with live active/signed_out status.
+func (h *Handler) ListAccounts(c *gin.Context) {
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	entries, activeSess := h.readJarHydrated(c, deviceID)
+	if len(entries) == 0 {
+		httpx.Respond(c, http.StatusOK, gin.H{"accounts": []BrowserAccountResponse{}})
+		return
+	}
+
+	var activeUserID string
+	if activeSess != nil {
+		activeUserID = activeSess.UserID.String()
+	}
+
+	resp := make([]BrowserAccountResponse, 0, len(entries))
+	refreshedEntries := make([]sessions.AccountJarEntry, 0, len(entries))
+	jarChanged := false
+
+	for _, entry := range entries {
+		item := BrowserAccountResponse{
+			UserID:    entry.UserID,
+			Email:     entry.Email,
+			Name:      entry.Name,
+			AvatarURL: entry.AvatarURL,
+			Status:    "signed_out",
+			IsActive:  false,
+		}
+		updatedEntry := entry
+
+		uid, err1 := uuid.Parse(entry.UserID)
+		sid, err2 := uuid.Parse(entry.SessionID)
+		if err1 == nil && err2 == nil && h.sessions != nil && deviceID != "" {
+			if _, err := h.sessions.ValidateSessionByID(c.Request.Context(), uid, sid, deviceID); err == nil {
+				item.Status = "active"
+				item.IsActive = (entry.UserID == activeUserID)
+				if u, uErr := h.service.GetUser(c.Request.Context(), uid); uErr == nil {
+					if u.Email != updatedEntry.Email {
+						jarChanged = true
+					}
+					item.Email = u.Email
+					item.Name = u.Name
+					item.AvatarURL = u.AvatarURL
+					updatedEntry.Email = u.Email
+					updatedEntry.Name = u.Name
+					updatedEntry.AvatarURL = u.AvatarURL
+				}
+			}
+		}
+
+		resp = append(resp, item)
+		refreshedEntries = append(refreshedEntries, updatedEntry)
+	}
+
+	if jarChanged && deviceID != "" {
+		h.writeJar(c, deviceID, refreshedEntries)
+	}
+
+	httpx.Respond(c, http.StatusOK, gin.H{"accounts": resp})
+}
+
+// SwitchAccount switches the browser's active Kael session cookies to another
+// active account in this browser's signed accounts jar.
+func (h *Handler) SwitchAccount(c *gin.Context) {
+	var req SwitchAccountRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	targetUID, err := uuid.Parse(req.UserID)
+	if err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_user", "invalid user_id", nil)
+		return
+	}
+
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	entries, _ := h.readJarHydrated(c, deviceID)
+	if h.sessions == nil || deviceID == "" {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "no browser session found", nil)
+		return
+	}
+
+	var targetSID uuid.UUID
+	for _, entry := range entries {
+		if entry.UserID == targetUID.String() {
+			sid, err := uuid.Parse(entry.SessionID)
+			if err == nil {
+				targetSID = sid
+			}
+			break
+		}
+	}
+	if targetSID == uuid.Nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "account_not_found", "account is not signed in on this browser", nil)
+		return
+	}
+
+	_, pair, err := h.sessions.SwitchToSession(c.Request.Context(), targetUID, targetSID, deviceID)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_expired", "that account's session has expired; please sign in again", nil)
+		return
+	}
+
+	user, err := h.service.GetUser(c.Request.Context(), targetUID)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_invalid", "account unavailable", nil)
+		return
+	}
+
+	SetAuthCookies(c, h.cfg, pair, deviceID)
+	updated := sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
+		UserID:    user.ID.String(),
+		SessionID: targetSID.String(),
+		Email:     user.Email,
+		Name:      user.Name,
+		AvatarURL: user.AvatarURL,
+	})
+	h.writeJar(c, deviceID, updated)
+
+	profile, pErr := h.service.GetProfile(c.Request.Context(), targetUID)
+	var out UserResponse
+	if pErr == nil {
+		out = mapProfile(profile)
+	} else {
+		out = mapUser(user)
+	}
+
+	httpx.Respond(c, http.StatusOK, AuthResponse{User: out})
+}
+
+// RemoveAccount removes a remembered account from the browser's accounts jar
+// (revoking its session first if still active).
+func (h *Handler) RemoveAccount(c *gin.Context) {
+	var req RemoveAccountRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	entries, activeSess := h.readJarHydrated(c, deviceID)
+
+	for _, entry := range entries {
+		if entry.UserID == req.UserID {
+			if uid, err1 := uuid.Parse(entry.UserID); err1 == nil {
+				if sid, err2 := uuid.Parse(entry.SessionID); err2 == nil {
+					_ = h.service.Logout(c.Request.Context(), uid, sid)
+				}
+			}
+			break
+		}
+	}
+
+	remaining := sessions.RemoveJarEntry(entries, req.UserID)
+	if deviceID != "" {
+		h.writeJar(c, deviceID, remaining)
+	}
+
+	if activeSess != nil && activeSess.UserID.String() == req.UserID {
+		ClearAuthCookies(c, h.cfg)
+	}
+
+	httpx.Respond(c, http.StatusOK, gin.H{"removed": true})
+}
+
+func (h *Handler) applyLoginCookies(c *gin.Context, result *LoginResult, keepActive bool) {
+	if result == nil || result.Tokens == nil || result.DeviceID == "" {
+		return
+	}
+	SetDeviceCookie(c, h.cfg, result.DeviceID)
+
+	entries, activeSess := h.readJarHydrated(c, result.DeviceID)
+	if result.User != nil && result.SessionID != uuid.Nil {
+		entries = sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
+			UserID:    result.User.ID.String(),
+			SessionID: result.SessionID.String(),
+			Email:     result.User.Email,
+			Name:      result.User.Name,
+			AvatarURL: result.User.AvatarURL,
+		})
+		h.writeJar(c, result.DeviceID, entries)
+	}
+
+	// Keep the existing active dashboard session untouched when adding an account
+	// exclusively for an OIDC login flow (keep_active=true) and an active session exists.
+	if keepActive && activeSess != nil {
+		return
+	}
+	SetAuthCookies(c, h.cfg, result.Tokens, result.DeviceID)
+}
+
+func (h *Handler) readJarHydrated(c *gin.Context, deviceID string) ([]sessions.AccountJarEntry, *sessions.Session) {
+	if h.sessions == nil || deviceID == "" {
+		return nil, nil
+	}
+
+	var entries []sessions.AccountJarEntry
+	if raw := sessions.ReadAccountsJarCookie(c, h.cfg); raw != "" {
+		if parsed, err := sessions.ParseAccountsJar(h.sessions.KeyRing(), raw, deviceID); err == nil {
+			entries = parsed
+		}
+	}
+
+	var activeSess *sessions.Session
+	if accessToken := sessions.ReadAccessTokenCookie(c, h.cfg); accessToken != "" {
+		if sess, err := h.sessions.ValidateAccess(c.Request.Context(), accessToken, deviceID); err == nil {
+			activeSess = sess
+		}
+	}
+
+	// Backward compatibility: hydrate jar from existing active session cookie if missing.
+	if activeSess != nil {
+		found := false
+		for _, e := range entries {
+			if e.UserID == activeSess.UserID.String() && e.SessionID == activeSess.ID.String() {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if u, err := h.service.GetUser(c.Request.Context(), activeSess.UserID); err == nil {
+				entries = sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
+					UserID:    u.ID.String(),
+					SessionID: activeSess.ID.String(),
+					Email:     u.Email,
+					Name:      u.Name,
+					AvatarURL: u.AvatarURL,
+				})
+				h.writeJar(c, deviceID, entries)
+			}
+		}
+	}
+
+	return entries, activeSess
+}
+
+func (h *Handler) writeJar(c *gin.Context, deviceID string, entries []sessions.AccountJarEntry) {
+	if h.sessions == nil || deviceID == "" {
+		return
+	}
+	if len(entries) == 0 {
+		sessions.SetAccountsJarCookie(c, h.cfg, "")
+		return
+	}
+	token, err := sessions.SignAccountsJar(h.sessions.KeyRing(), deviceID, entries, h.cfg.AccountsCookieTTL)
+	if err != nil {
+		return
+	}
+	sessions.SetAccountsJarCookie(c, h.cfg, token)
 }
 
 // PasswordForgot requests a password reset link
@@ -425,8 +787,11 @@ func (h *Handler) EmailVerify(c *gin.Context) {
 
 	if res.Login != nil {
 		if res.Login.Tokens != nil && res.Login.DeviceID != "" {
-			SetAuthCookies(c, h.cfg, res.Login.Tokens, res.Login.DeviceID)
+			h.applyLoginCookies(c, res.Login, req.KeepActive)
 			resp["signed_in"] = true
+			if res.Login.User != nil {
+				resp["user_id"] = res.Login.User.ID.String()
+			}
 		} else if res.Login.DeviceID != "" {
 			SetDeviceCookie(c, h.cfg, res.Login.DeviceID)
 		}

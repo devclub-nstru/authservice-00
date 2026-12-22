@@ -1372,41 +1372,6 @@ const docTemplate = `{
                 }
             }
         },
-        "/auth/logout": {
-            "post": {
-                "description": "Revoke the current session token",
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "auth"
-                ],
-                "summary": "Logout",
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "allOf": [
-                                {
-                                    "$ref": "#/definitions/httpx.Response"
-                                },
-                                {
-                                    "type": "object",
-                                    "properties": {
-                                        "data": {
-                                            "type": "object",
-                                            "additionalProperties": {
-                                                "type": "boolean"
-                                            }
-                                        }
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                }
-            }
-        },
         "/auth/me": {
             "get": {
                 "description": "Get the profile of the currently authenticated user, including connected clients",
@@ -4141,6 +4106,9 @@ const docTemplate = `{
             "properties": {
                 "email": {
                     "type": "string"
+                },
+                "tx": {
+                    "type": "string"
                 }
             }
         },
@@ -4161,6 +4129,9 @@ const docTemplate = `{
                 "token"
             ],
             "properties": {
+                "keep_active": {
+                    "type": "boolean"
+                },
                 "token": {
                     "type": "string"
                 }
@@ -4175,6 +4146,9 @@ const docTemplate = `{
             "properties": {
                 "email": {
                     "type": "string"
+                },
+                "keep_active": {
+                    "type": "boolean"
                 },
                 "password": {
                     "type": "string"
@@ -4197,6 +4171,9 @@ const docTemplate = `{
                 },
                 "factor": {
                     "type": "string"
+                },
+                "keep_active": {
+                    "type": "boolean"
                 }
             }
         },
@@ -4271,6 +4248,9 @@ const docTemplate = `{
                 "password": {
                     "type": "string",
                     "minLength": 8
+                },
+                "tx": {
+                    "type": "string"
                 }
             }
         },

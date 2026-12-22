@@ -15,8 +15,9 @@ type SignupRequest struct {
 }
 
 type LoginRequest struct {
-	Email    string `json:"email" binding:"required,email"`
-	Password string `json:"password" binding:"required"`
+	Email      string `json:"email" binding:"required,email"`
+	Password   string `json:"password" binding:"required"`
+	KeepActive bool   `json:"keep_active" binding:"omitempty"`
 }
 
 type PasswordForgotRequest struct {
@@ -38,7 +39,8 @@ type PasswordSetRequest struct {
 }
 
 type EmailVerifyRequest struct {
-	Token string `json:"token" binding:"required"`
+	Token      string `json:"token" binding:"required"`
+	KeepActive bool   `json:"keep_active" binding:"omitempty"`
 }
 
 type EmailResendRequest struct {
@@ -54,6 +56,28 @@ type MFAVerifyRequest struct {
 	ChallengeToken string `json:"challenge_token" binding:"required"`
 	Factor         string `json:"factor" binding:"required"`
 	Code           string `json:"code" binding:"required"`
+	KeepActive     bool   `json:"keep_active" binding:"omitempty"`
+}
+
+type BrowserAccountResponse struct {
+	UserID    string  `json:"user_id"`
+	Email     string  `json:"email"`
+	Name      *string `json:"name,omitempty"`
+	AvatarURL *string `json:"avatar_url,omitempty"`
+	Status    string  `json:"status"` // "active" or "signed_out"
+	IsActive  bool    `json:"is_active"`
+}
+
+type SwitchAccountRequest struct {
+	UserID string `json:"user_id" binding:"required"`
+}
+
+type RemoveAccountRequest struct {
+	UserID string `json:"user_id" binding:"required"`
+}
+
+type LogoutRequest struct {
+	UserID string `json:"user_id" binding:"omitempty"`
 }
 
 type MFATriggerRequest struct {

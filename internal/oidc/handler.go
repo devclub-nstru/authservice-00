@@ -84,7 +84,21 @@ func (h *Handler) Authorize(c *gin.Context) {
 		return
 	}
 
-	result, err := h.service.Authorize(c.Request.Context(), params, userID, sessionID)
+	// For every fresh /oidc/authorize request (no tx yet), if this browser has 1 or more
+	// remembered accounts (or an active session), always show the account chooser so
+	// "Use another account" is one click away.
+	var result *AuthorizeResult
+	var err error
+	if txID == "" {
+		entries, _ := h.readJarHydrated(c)
+		if len(entries) > 0 || userID != uuid.Nil {
+			result, err = h.service.StartChooserTransaction(c.Request.Context(), params)
+		} else {
+			result, err = h.service.Authorize(c.Request.Context(), params, uuid.Nil, uuid.Nil)
+		}
+	} else {
+		result, err = h.service.Authorize(c.Request.Context(), params, userID, sessionID)
+	}
 	if err != nil {
 		switch err {
 		case ErrMFAPending:
@@ -119,7 +133,7 @@ func (h *Handler) Authorize(c *gin.Context) {
 		redirectURL.RawQuery = q.Encode()
 		c.Redirect(http.StatusFound, redirectURL.String())
 
-	case "redirect_login", "redirect_consent":
+	case "redirect_login", "redirect_consent", "redirect_choose":
 		c.Redirect(http.StatusFound, result.RedirectURI)
 
 	case "redirect_error":
@@ -154,16 +168,118 @@ func (h *Handler) Authorize(c *gin.Context) {
 // @Failure      400 {object} httpx.Response{error=httpx.ErrorResponse}
 // @Failure      401 {object} httpx.Response{error=httpx.ErrorResponse}
 // @Router       /oidc/consent/details [get]
-func (h *Handler) GetConsentDetails(c *gin.Context) {
-	userID, _, err := h.resolveSession(c)
-	if err != nil {
-		httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
-		return
-	}
-
+func (h *Handler) GetChooserDetails(c *gin.Context) {
 	txID := c.Query("tx")
 	if txID == "" {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", "transaction id required", nil)
+		return
+	}
+
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	entries, activeSess := h.readJarHydrated(c)
+
+	var activeUID string
+	if activeSess != nil {
+		activeUID = activeSess.UserID.String()
+	}
+
+	items := make([]ChooserAccountItem, 0, len(entries))
+	for _, entry := range entries {
+		item := ChooserAccountItem{
+			UserID:    entry.UserID,
+			Email:     entry.Email,
+			Name:      entry.Name,
+			AvatarURL: entry.AvatarURL,
+			Status:    "signed_out",
+			IsActive:  false,
+		}
+		uid, err1 := uuid.Parse(entry.UserID)
+		sid, err2 := uuid.Parse(entry.SessionID)
+		if err1 == nil && err2 == nil && deviceID != "" {
+			if _, err := h.sessionsService.ValidateSessionByID(c.Request.Context(), uid, sid, deviceID); err == nil {
+				item.Status = "active"
+				item.IsActive = (entry.UserID == activeUID)
+			}
+		}
+		items = append(items, item)
+	}
+
+	details, err := h.service.GetChooserDetails(c.Request.Context(), txID, items)
+	if err != nil {
+		h.handleOAuthError(c, err)
+		return
+	}
+
+	httpx.Respond(c, http.StatusOK, details)
+}
+
+func (h *Handler) SubmitChooserSelection(c *gin.Context) {
+	var req ChooserSelectRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	targetUID, err := uuid.Parse(req.UserID)
+	if err != nil {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_user", "invalid user_id", nil)
+		return
+	}
+
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	entries, activeSess := h.readJarHydrated(c)
+
+	var targetSID uuid.UUID
+	for _, entry := range entries {
+		if entry.UserID == targetUID.String() {
+			if sid, err := uuid.Parse(entry.SessionID); err == nil {
+				targetSID = sid
+			}
+			break
+		}
+	}
+	if targetSID == uuid.Nil && activeSess != nil && activeSess.UserID == targetUID {
+		targetSID = activeSess.ID
+	}
+	if targetSID == uuid.Nil || deviceID == "" {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_required", "account is not signed in on this browser", nil)
+		return
+	}
+
+	if _, err := h.sessionsService.ValidateSessionByID(c.Request.Context(), targetUID, targetSID, deviceID); err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_expired", "that account's session has expired; please sign in again", nil)
+		return
+	}
+
+	resp, err := h.service.SelectAccountForTransaction(c.Request.Context(), req.TransactionID, targetUID, targetSID)
+	if err != nil {
+		if err == ErrAccessDenied {
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: &targetUID,
+				Action:      audit.ActionOIDCAccessDenied,
+				Status:      audit.StatusFailure,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+				Metadata:    map[string]any{"transaction_id": req.TransactionID, "reason": err.Error()},
+			})
+		}
+		h.handleOAuthError(c, err)
+		return
+	}
+
+	httpx.Respond(c, http.StatusOK, resp)
+}
+
+func (h *Handler) GetConsentDetails(c *gin.Context) {
+	txID := c.Query("tx")
+	if txID == "" {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", "transaction id required", nil)
+		return
+	}
+
+	userID, _, err := h.resolveSessionForTransaction(c, txID)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
 		return
 	}
 
@@ -188,15 +304,15 @@ func (h *Handler) GetConsentDetails(c *gin.Context) {
 // @Failure      401 {object} httpx.Response{error=httpx.ErrorResponse}
 // @Router       /oidc/consent [post]
 func (h *Handler) SubmitConsent(c *gin.Context) {
-	userID, sessionID, err := h.resolveSession(c)
-	if err != nil {
-		httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
-		return
-	}
-
 	var req ConsentSubmitRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	userID, sessionID, err := h.resolveSessionForTransaction(c, req.TransactionID)
+	if err != nil {
+		httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
 		return
 	}
 
@@ -438,6 +554,9 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 		if clientID != "" {
 			q.Set("client_id", clientID)
 		}
+		if claims.Sub != "" {
+			q.Set("hint_sub", claims.Sub)
+		}
 		if postLogoutRedirectURI != "" {
 			if clientID == "" || !h.service.ValidatePostLogoutRedirectURI(c.Request.Context(), clientID, postLogoutRedirectURI) {
 				h.redirectFrontendError(c, "invalid_redirect_uri", "post_logout_redirect_uri is not registered for this client")
@@ -460,18 +579,52 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 
 // LogoutClient revokes OIDC tokens for a single client while keeping the user's Kael session active.
 func (h *Handler) LogoutClient(c *gin.Context) {
-	userID, _, err := h.resolveSession(c)
-	if err != nil {
-		httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
-		return
-	}
-
 	var req struct {
 		ClientID string `json:"client_id" binding:"required"`
+		UserID   string `json:"user_id" binding:"omitempty"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
 		return
+	}
+
+	var userID uuid.UUID
+	if req.UserID != "" {
+		parsedUID, err := uuid.Parse(req.UserID)
+		if err != nil {
+			httpx.RespondError(c, http.StatusBadRequest, "invalid_user", "invalid user_id", nil)
+			return
+		}
+		deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+		entries, activeSess := h.readJarHydrated(c)
+		var targetSID uuid.UUID
+		for _, entry := range entries {
+			if entry.UserID == parsedUID.String() {
+				if sid, err := uuid.Parse(entry.SessionID); err == nil {
+					targetSID = sid
+				}
+				break
+			}
+		}
+		if targetSID == uuid.Nil && activeSess != nil && activeSess.UserID == parsedUID {
+			targetSID = activeSess.ID
+		}
+		if targetSID == uuid.Nil || deviceID == "" {
+			httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
+			return
+		}
+		if _, err := h.sessionsService.ValidateSessionByID(c.Request.Context(), parsedUID, targetSID, deviceID); err != nil {
+			httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
+			return
+		}
+		userID = parsedUID
+	} else {
+		var err error
+		userID, _, err = h.resolveSession(c)
+		if err != nil {
+			httpx.RespondError(c, http.StatusUnauthorized, "session_required", "authentication required", nil)
+			return
+		}
 	}
 
 	if err := h.service.LogoutClientForUser(c.Request.Context(), userID, req.ClientID); err != nil {
@@ -576,6 +729,73 @@ func (h *Handler) resolveSession(c *gin.Context) (uuid.UUID, uuid.UUID, error) {
 	}
 
 	return session.UserID, session.ID, nil
+}
+
+// resolveSessionForTransaction resolves the acting (userID, sessionID) for an OIDC
+// consent request. If the transaction was bound to a specific account in /oidc/choose,
+// it validates that account's session in the browser's signed accounts jar so non-active
+// accounts can complete consent without changing Kael's active dashboard session.
+// Falls back to the active session cookie for backward compatibility.
+func (h *Handler) resolveSessionForTransaction(c *gin.Context, txID string) (uuid.UUID, uuid.UUID, error) {
+	tx, err := h.service.FindPendingTransaction(c.Request.Context(), txID)
+	if err == nil && tx.UserID != nil && tx.SessionID != nil {
+		deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+		entries, activeSess := h.readJarHydrated(c)
+		authorized := activeSess != nil && activeSess.UserID == *tx.UserID && activeSess.ID == *tx.SessionID
+		if !authorized {
+			for _, entry := range entries {
+				if entry.UserID == tx.UserID.String() && entry.SessionID == tx.SessionID.String() {
+					authorized = true
+					break
+				}
+			}
+		}
+		if authorized && deviceID != "" {
+			if sess, sErr := h.sessionsService.ValidateSessionByID(c.Request.Context(), *tx.UserID, *tx.SessionID, deviceID); sErr == nil {
+				return sess.UserID, sess.ID, nil
+			}
+		}
+		return uuid.Nil, uuid.Nil, ErrSessionRequired
+	}
+	return h.resolveSession(c)
+}
+
+func (h *Handler) readJarHydrated(c *gin.Context) ([]sessions.AccountJarEntry, *sessions.Session) {
+	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	if h.sessionsService == nil || deviceID == "" {
+		return nil, nil
+	}
+
+	var entries []sessions.AccountJarEntry
+	if raw := sessions.ReadAccountsJarCookie(c, h.cfg); raw != "" {
+		if parsed, err := sessions.ParseAccountsJar(h.sessionsService.KeyRing(), raw, deviceID); err == nil {
+			entries = parsed
+		}
+	}
+
+	var activeSess *sessions.Session
+	if accessToken := sessions.ReadAccessTokenCookie(c, h.cfg); accessToken != "" {
+		if sess, err := h.sessionsService.ValidateAccess(c.Request.Context(), accessToken, deviceID); err == nil {
+			activeSess = sess
+		}
+	}
+
+	if activeSess != nil {
+		found := false
+		for _, e := range entries {
+			if e.UserID == activeSess.UserID.String() && e.SessionID == activeSess.ID.String() {
+				found = true
+				break
+			}
+		}
+		if !found {
+			entries = sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
+				UserID:    activeSess.UserID.String(),
+				SessionID: activeSess.ID.String(),
+			})
+		}
+	}
+	return entries, activeSess
 }
 
 const (

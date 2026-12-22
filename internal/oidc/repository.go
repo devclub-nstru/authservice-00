@@ -261,12 +261,12 @@ func (r *Repository) DeleteConsent(ctx context.Context, userID uuid.UUID, client
 func (r *Repository) CreateTransaction(ctx context.Context, tx OIDCAuthorizationTransaction) (*OIDCAuthorizationTransaction, error) {
 	query := `
 		INSERT INTO oidc_authorization_transactions
-			(client_id, user_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, response_type, status, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id, client_id, user_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, response_type, status, expires_at, created_at`
+			(client_id, user_id, session_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, response_type, status, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING id, client_id, user_id, session_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, response_type, status, expires_at, created_at`
 
 	row := r.db.QueryRow(ctx, query,
-		tx.ClientPK, tx.UserID, tx.RedirectURI, tx.Scope, tx.State, tx.Nonce,
+		tx.ClientPK, tx.UserID, tx.SessionID, tx.RedirectURI, tx.Scope, tx.State, tx.Nonce,
 		tx.CodeChallenge, tx.CodeChallengeMethod, tx.ResponseType, tx.Status, tx.ExpiresAt,
 	)
 	return scanTransaction(row)
@@ -274,7 +274,7 @@ func (r *Repository) CreateTransaction(ctx context.Context, tx OIDCAuthorization
 
 func (r *Repository) FindTransactionByID(ctx context.Context, id uuid.UUID) (*OIDCAuthorizationTransaction, error) {
 	query := `
-		SELECT id, client_id, user_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, response_type, status, expires_at, created_at
+		SELECT id, client_id, user_id, session_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, response_type, status, expires_at, created_at
 		FROM oidc_authorization_transactions
 		WHERE id = $1`
 
@@ -292,6 +292,14 @@ func (r *Repository) UpdateTransactionUserID(ctx context.Context, id uuid.UUID, 
 	_, err := r.db.Exec(ctx,
 		`UPDATE oidc_authorization_transactions SET user_id = $2 WHERE id = $1`,
 		id, userID,
+	)
+	return err
+}
+
+func (r *Repository) UpdateTransactionSelection(ctx context.Context, id uuid.UUID, userID uuid.UUID, sessionID uuid.UUID) error {
+	_, err := r.db.Exec(ctx,
+		`UPDATE oidc_authorization_transactions SET user_id = $2, session_id = $3 WHERE id = $1`,
+		id, userID, sessionID,
 	)
 	return err
 }
@@ -344,7 +352,7 @@ func scanOIDCToken(row pgx.Row) (*OIDCToken, error) {
 func scanTransaction(row pgx.Row) (*OIDCAuthorizationTransaction, error) {
 	var tx OIDCAuthorizationTransaction
 	if err := row.Scan(
-		&tx.ID, &tx.ClientPK, &tx.UserID, &tx.RedirectURI, &tx.Scope,
+		&tx.ID, &tx.ClientPK, &tx.UserID, &tx.SessionID, &tx.RedirectURI, &tx.Scope,
 		&tx.State, &tx.Nonce, &tx.CodeChallenge, &tx.CodeChallengeMethod,
 		&tx.ResponseType, &tx.Status, &tx.ExpiresAt, &tx.CreatedAt,
 	); err != nil {

@@ -46,6 +46,126 @@ func NewService(repo *Repository, cfg *config.Config, outboxRepo *outbox.Reposit
 	return &Service{repo: repo, cfg: cfg, outboxRepo: outboxRepo, keyRing: kr}
 }
 
+func (s *Service) KeyRing() *KeyRing {
+	return s.keyRing
+}
+
+// ValidateSessionByID validates a specific session_id (e.g. from the signed
+// browser accounts jar) against Postgres without requiring it to be the active
+// access-token cookie.
+func (s *Service) ValidateSessionByID(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID, cookieDeviceID string) (*Session, error) {
+	if userID == uuid.Nil || sessionID == uuid.Nil || cookieDeviceID == "" {
+		return nil, ErrSessionInvalid
+	}
+
+	session, err := s.repo.FindByID(ctx, sessionID)
+	if err != nil {
+		return nil, ErrSessionInvalid
+	}
+
+	if session.UserID != userID || !session.IsActive || session.RevokedAt != nil {
+		return nil, ErrSessionInvalid
+	}
+
+	if subtle.ConstantTimeCompare([]byte(session.DeviceID), []byte(cookieDeviceID)) != 1 {
+		return nil, ErrDeviceMismatch
+	}
+
+	if session.MFAPending {
+		return nil, ErrMFAPending
+	}
+
+	if !session.EmailVerified {
+		return nil, ErrEmailNotVerified
+	}
+
+	now := time.Now()
+	if s.cfg.SessionIdleTTL > 0 && now.Sub(session.LastSeenAt) > s.cfg.SessionIdleTTL {
+		_ = s.repo.RevokeByIDInternal(ctx, session.ID)
+		return nil, ErrSessionExpired
+	}
+
+	if now.After(session.ExpiresAt) {
+		_ = s.repo.RevokeByIDInternal(ctx, session.ID)
+		return nil, ErrSessionExpired
+	}
+
+	if now.Sub(session.LastSeenAt) > lastSeenUpdateInterval {
+		_ = s.repo.UpdateLastSeen(ctx, session.ID)
+	}
+	return session, nil
+}
+
+// SwitchToSession atomically validates an active session belonging to userID on
+// cookieDeviceID, rotates its refresh token hash, and returns a fresh TokenPair
+// so the browser can switch its active cookies to that account.
+func (s *Service) SwitchToSession(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID, cookieDeviceID string) (*Session, *TokenPair, error) {
+	if userID == uuid.Nil || sessionID == uuid.Nil || cookieDeviceID == "" {
+		return nil, nil, ErrSessionInvalid
+	}
+
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	session, err := s.repo.FindByIDForUpdateTx(ctx, tx, sessionID)
+	if err != nil {
+		return nil, nil, ErrSessionInvalid
+	}
+
+	if session.ID != sessionID || session.UserID != userID || !session.IsActive || session.RevokedAt != nil {
+		return nil, nil, ErrSessionInvalid
+	}
+
+	if subtle.ConstantTimeCompare([]byte(session.DeviceID), []byte(cookieDeviceID)) != 1 {
+		return nil, nil, ErrDeviceMismatch
+	}
+
+	if session.MFAPending {
+		return nil, nil, ErrMFAPending
+	}
+
+	if !session.EmailVerified {
+		return nil, nil, ErrEmailNotVerified
+	}
+
+	now := time.Now()
+	if s.cfg.SessionIdleTTL > 0 && now.Sub(session.LastSeenAt) > s.cfg.SessionIdleTTL {
+		_ = s.repo.RevokeByIDInternalTx(ctx, tx, session.ID, now)
+		_ = tx.Commit(ctx)
+		return nil, nil, ErrSessionExpired
+	}
+	if now.After(session.ExpiresAt) {
+		_ = s.repo.RevokeByIDInternalTx(ctx, tx, session.ID, now)
+		_ = tx.Commit(ctx)
+		return nil, nil, ErrSessionExpired
+	}
+
+	pair, err := s.mintTokenPair(session.UserID, session.ID, cookieDeviceID, now, s.cfg.SessionRefreshTTL)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	newHash := security.HashToken(pair.RefreshToken)
+	rotated, err := s.repo.RotateTokenTx(ctx, tx, session.ID, session.TokenHash, newHash, pair.RefreshExpiry, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !rotated {
+		return nil, nil, ErrSessionInvalid
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	return session, pair, nil
+}
+
 func (s *Service) Create(ctx context.Context, userID uuid.UUID, deviceID string, ipAddress string, userAgent string) (*Session, *TokenPair, error) {
 	if deviceID == "" {
 		return nil, nil, errors.New("device id required")

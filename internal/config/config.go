@@ -33,8 +33,10 @@ type Config struct {
 	SessionTTL             time.Duration
 	SessionRefreshTTL      time.Duration
 	SessionIdleTTL         time.Duration
-	DeviceCookieName       string
-	DeviceCookieTTL        time.Duration
+	DeviceCookieName         string
+	DeviceCookieTTL          time.Duration
+	AccountsCookieName       string
+	AccountsCookieTTL        time.Duration
 	AccessTokenCookieName    string
 	RefreshTokenCookieName   string
 	AccessTokenTTL           time.Duration
@@ -122,8 +124,10 @@ func Load() (*Config, error) {
 		SessionTTL:             getDuration("SESSION_TTL", 24*time.Hour),
 		SessionRefreshTTL:      getDuration("SESSION_REFRESH_TTL", 24*time.Hour),
 		SessionIdleTTL:         getDuration("SESSION_IDLE_TTL", 24*time.Hour),
-		DeviceCookieName:       getString("DEVICE_COOKIE_NAME", "kael_device_id"),
-		DeviceCookieTTL:        getDuration("DEVICE_COOKIE_TTL", 365*24*time.Hour),
+		DeviceCookieName:         getString("DEVICE_COOKIE_NAME", "kael_device_id"),
+		DeviceCookieTTL:          getDuration("DEVICE_COOKIE_TTL", 365*24*time.Hour),
+		AccountsCookieName:       getString("ACCOUNTS_COOKIE_NAME", "kael_accounts"),
+		AccountsCookieTTL:        getDuration("ACCOUNTS_COOKIE_TTL", 30*24*time.Hour),
 		AccessTokenCookieName:    getString("ACCESS_TOKEN_COOKIE_NAME", "kael_access_token"),
 		RefreshTokenCookieName:   getString("REFRESH_TOKEN_COOKIE_NAME", "kael_refresh_token"),
 		AccessTokenTTL:           getDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
