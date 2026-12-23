@@ -25,11 +25,12 @@ const (
 // signed in on this browser. Access is never granted from this cookie alone —
 // every switch or OIDC action verifies the session_id against Postgres.
 type AccountJarEntry struct {
-	UserID    string  `json:"uid"`
-	SessionID string  `json:"sid"`
-	Email     string  `json:"email"`
-	Name      *string `json:"name,omitempty"`
-	AvatarURL *string `json:"avatar_url,omitempty"`
+	UserID     string  `json:"uid"`
+	SessionID  string  `json:"sid"`
+	Email      string  `json:"email"`
+	Name       *string `json:"name,omitempty"`
+	AvatarURL  *string `json:"avatar_url,omitempty"`
+	AuthMethod string  `json:"method,omitempty"` // "google", "github", "password"
 }
 
 type accountsJarClaims struct {
@@ -155,8 +156,17 @@ func ParseAccountsJar(kr *KeyRing, token string, cookieDeviceID string) ([]Accou
 }
 
 // UpsertJarEntry places entry at the front of the list (deduplicated by UserID)
-// and caps the list at MaxBrowserAccounts.
+// and caps the list at MaxBrowserAccounts. If entry.AuthMethod is empty, any
+// previously recorded AuthMethod for the same UserID is preserved.
 func UpsertJarEntry(entries []AccountJarEntry, entry AccountJarEntry) []AccountJarEntry {
+	if entry.AuthMethod == "" {
+		for _, existing := range entries {
+			if existing.UserID == entry.UserID && existing.AuthMethod != "" {
+				entry.AuthMethod = existing.AuthMethod
+				break
+			}
+		}
+	}
 	out := make([]AccountJarEntry, 0, MaxBrowserAccounts)
 	out = append(out, entry)
 	for _, existing := range entries {

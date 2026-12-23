@@ -186,12 +186,13 @@ func (h *Handler) GetChooserDetails(c *gin.Context) {
 	items := make([]ChooserAccountItem, 0, len(entries))
 	for _, entry := range entries {
 		item := ChooserAccountItem{
-			UserID:    entry.UserID,
-			Email:     entry.Email,
-			Name:      entry.Name,
-			AvatarURL: entry.AvatarURL,
-			Status:    "signed_out",
-			IsActive:  false,
+			UserID:     entry.UserID,
+			Email:      entry.Email,
+			Name:       entry.Name,
+			AvatarURL:  entry.AvatarURL,
+			AuthMethod: entry.AuthMethod,
+			Status:     "signed_out",
+			IsActive:   false,
 		}
 		uid, err1 := uuid.Parse(entry.UserID)
 		sid, err2 := uuid.Parse(entry.SessionID)

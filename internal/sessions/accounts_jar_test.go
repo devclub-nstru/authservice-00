@@ -21,7 +21,7 @@ func TestAccountsJarSignParseAndRotation(t *testing.T) {
 
 	name := "Alice"
 	entries := []AccountJarEntry{
-		{UserID: "u1", SessionID: "s1", Email: "alice@example.com", Name: &name},
+		{UserID: "u1", SessionID: "s1", Email: "alice@example.com", Name: &name, AuthMethod: "google"},
 	}
 
 	token, err := SignAccountsJar(krOld, "device-1", entries, time.Hour)
@@ -34,7 +34,7 @@ func TestAccountsJarSignParseAndRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseAccountsJar: %v", err)
 	}
-	if len(parsed) != 1 || parsed[0].UserID != "u1" || parsed[0].SessionID != "s1" {
+	if len(parsed) != 1 || parsed[0].UserID != "u1" || parsed[0].SessionID != "s1" || parsed[0].AuthMethod != "google" {
 		t.Fatalf("unexpected parsed entries: %+v", parsed)
 	}
 
@@ -75,13 +75,19 @@ func TestAccountsJarUpsertCapAndRemove(t *testing.T) {
 		t.Fatalf("expected u7 at front, got %s", entries[0].UserID)
 	}
 
-	// Upserting an existing user moves it to front without duplicates
+	// Upserting an existing user moves it to front without duplicates and preserves AuthMethod when omitted
+	entries = UpsertJarEntry(entries, AccountJarEntry{
+		UserID:     "u5",
+		SessionID:  "s5-oauth",
+		Email:      "user5@example.com",
+		AuthMethod: "github",
+	})
 	entries = UpsertJarEntry(entries, AccountJarEntry{
 		UserID:    "u5",
 		SessionID: "s5-new",
 		Email:     "user5@example.com",
 	})
-	if len(entries) != MaxBrowserAccounts || entries[0].UserID != "u5" || entries[0].SessionID != "s5-new" {
+	if len(entries) != MaxBrowserAccounts || entries[0].UserID != "u5" || entries[0].SessionID != "s5-new" || entries[0].AuthMethod != "github" {
 		t.Fatalf("unexpected entries after re-upsert: %+v", entries)
 	}
 

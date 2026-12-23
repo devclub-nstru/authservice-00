@@ -274,11 +274,12 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 				}
 			}
 			entries = sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
-				UserID:    loginResult.User.ID.String(),
-				SessionID: loginResult.SessionID.String(),
-				Email:     loginResult.User.Email,
-				Name:      loginResult.User.Name,
-				AvatarURL: loginResult.User.AvatarURL,
+				UserID:     loginResult.User.ID.String(),
+				SessionID:  loginResult.SessionID.String(),
+				Email:      loginResult.User.Email,
+				Name:       loginResult.User.Name,
+				AvatarURL:  loginResult.User.AvatarURL,
+				AuthMethod: provider,
 			})
 			if token, err := sessions.SignAccountsJar(h.sessions.KeyRing(), loginResult.DeviceID, entries, h.cfg.AccountsCookieTTL); err == nil {
 				sessions.SetAccountsJarCookie(c, h.cfg, token)

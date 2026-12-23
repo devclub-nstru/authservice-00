@@ -94,7 +94,7 @@ func (h *Handler) Login(c *gin.Context) {
 	}
 
 	if result.Tokens != nil && result.DeviceID != "" {
-		h.applyLoginCookies(c, result, req.KeepActive)
+		h.applyLoginCookies(c, result, req.KeepActive, "password")
 	} else if result.DeviceID != "" {
 		SetDeviceCookie(c, h.cfg, result.DeviceID)
 	}
@@ -152,7 +152,7 @@ func (h *Handler) VerifyMFA(c *gin.Context) {
 	}
 
 	if result.Tokens != nil {
-		h.applyLoginCookies(c, result, req.KeepActive)
+		h.applyLoginCookies(c, result, req.KeepActive, "")
 	}
 
 	uid := result.User.ID
@@ -218,7 +218,7 @@ func (h *Handler) Refresh(c *gin.Context) {
 	}
 
 	if result.Tokens != nil {
-		h.applyLoginCookies(c, result, false)
+		h.applyLoginCookies(c, result, false, "")
 	}
 	httpx.Respond(c, http.StatusOK, AuthResponse{User: mapUser(result.User)})
 }
@@ -388,12 +388,13 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 
 	for _, entry := range entries {
 		item := BrowserAccountResponse{
-			UserID:    entry.UserID,
-			Email:     entry.Email,
-			Name:      entry.Name,
-			AvatarURL: entry.AvatarURL,
-			Status:    "signed_out",
-			IsActive:  false,
+			UserID:     entry.UserID,
+			Email:      entry.Email,
+			Name:       entry.Name,
+			AvatarURL:  entry.AvatarURL,
+			AuthMethod: entry.AuthMethod,
+			Status:     "signed_out",
+			IsActive:   false,
 		}
 		updatedEntry := entry
 
@@ -533,7 +534,7 @@ func (h *Handler) RemoveAccount(c *gin.Context) {
 	httpx.Respond(c, http.StatusOK, gin.H{"removed": true})
 }
 
-func (h *Handler) applyLoginCookies(c *gin.Context, result *LoginResult, keepActive bool) {
+func (h *Handler) applyLoginCookies(c *gin.Context, result *LoginResult, keepActive bool, authMethod string) {
 	if result == nil || result.Tokens == nil || result.DeviceID == "" {
 		return
 	}
@@ -542,11 +543,12 @@ func (h *Handler) applyLoginCookies(c *gin.Context, result *LoginResult, keepAct
 	entries, activeSess := h.readJarHydrated(c, result.DeviceID)
 	if result.User != nil && result.SessionID != uuid.Nil {
 		entries = sessions.UpsertJarEntry(entries, sessions.AccountJarEntry{
-			UserID:    result.User.ID.String(),
-			SessionID: result.SessionID.String(),
-			Email:     result.User.Email,
-			Name:      result.User.Name,
-			AvatarURL: result.User.AvatarURL,
+			UserID:     result.User.ID.String(),
+			SessionID:  result.SessionID.String(),
+			Email:      result.User.Email,
+			Name:       result.User.Name,
+			AvatarURL:  result.User.AvatarURL,
+			AuthMethod: authMethod,
 		})
 		h.writeJar(c, result.DeviceID, entries)
 	}
@@ -804,7 +806,7 @@ func (h *Handler) EmailVerify(c *gin.Context) {
 
 	if res.Login != nil {
 		if res.Login.Tokens != nil && res.Login.DeviceID != "" {
-			h.applyLoginCookies(c, res.Login, keepActive)
+			h.applyLoginCookies(c, res.Login, keepActive, "password")
 			resp["signed_in"] = true
 			if res.Login.User != nil {
 				resp["user_id"] = res.Login.User.ID.String()
@@ -863,7 +865,7 @@ func (h *Handler) EmailVerificationStatus(c *gin.Context) {
 
 	if res.Login != nil {
 		if res.Login.Tokens != nil && res.Login.DeviceID != "" {
-			h.applyLoginCookies(c, res.Login, res.KeepActive)
+			h.applyLoginCookies(c, res.Login, res.KeepActive, "password")
 			resp["signed_in"] = true
 			if res.Login.User != nil {
 				resp["user_id"] = res.Login.User.ID.String()

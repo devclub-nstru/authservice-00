@@ -101,13 +101,14 @@ type ConsentSubmitResponse struct {
 }
 
 type ChooserAccountItem struct {
-	UserID    string  `json:"user_id"`
-	Email     string  `json:"email"`
-	Name      *string `json:"name,omitempty"`
-	AvatarURL *string `json:"avatar_url,omitempty"`
-	Status    string  `json:"status"` // "active" or "signed_out"
-	IsActive  bool    `json:"is_active"`
-	Allowed   bool    `json:"allowed"`
+	UserID     string  `json:"user_id"`
+	Email      string  `json:"email"`
+	Name       *string `json:"name,omitempty"`
+	AvatarURL  *string `json:"avatar_url,omitempty"`
+	AuthMethod string  `json:"auth_method,omitempty"`
+	Status     string  `json:"status"` // "active" or "signed_out"
+	IsActive   bool    `json:"is_active"`
+	Allowed    bool    `json:"allowed"`
 }
 
 type ChooserDetailsResponse struct {
