@@ -25,6 +25,11 @@ type EmailVerifyRequest struct {
 	Code string `json:"code" binding:"required"`
 }
 
+type DisableFactorRequest struct {
+	Password string `json:"password"`
+	Code     string `json:"code"`
+}
+
 func NewHandler(service *Service, auditService *audit.Service) *Handler {
 	return &Handler{service: service, audit: auditService}
 }
@@ -46,11 +51,14 @@ func (h *Handler) EnableTOTP(c *gin.Context) {
 
 	secret, url, err := h.service.StartTOTPSetup(c.Request.Context(), userID)
 	if err != nil {
-		if errors.Is(err, ErrTOTPUnavailable) {
+		switch {
+		case errors.Is(err, ErrTOTPUnavailable):
 			httpx.RespondError(c, http.StatusBadRequest, "totp_unavailable", err.Error(), nil)
-			return
+		case errors.Is(err, ErrAlreadyEnabled):
+			httpx.RespondError(c, http.StatusConflict, "totp_already_enabled", "disable existing totp before re-enrolling", nil)
+		default:
+			httpx.RespondError(c, http.StatusInternalServerError, "totp_setup_failed", err.Error(), nil)
 		}
-		httpx.RespondError(c, http.StatusInternalServerError, "totp_setup_failed", err.Error(), nil)
 		return
 	}
 
@@ -83,7 +91,8 @@ func (h *Handler) VerifyTOTP(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.ConfirmTOTPSetup(c.Request.Context(), userID, req.Code); err != nil {
+	sessionID := getSessionID(c)
+	if err := h.service.ConfirmTOTPSetup(c.Request.Context(), userID, req.Code, sessionID); err != nil {
 		switch {
 		case errors.Is(err, ErrTOTPUnavailable):
 			httpx.RespondError(c, http.StatusBadRequest, "totp_unavailable", err.Error(), nil)
@@ -123,7 +132,14 @@ func (h *Handler) DisableTOTP(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.DisableFactor(c.Request.Context(), userID, "totp"); err != nil {
+	var req DisableFactorRequest
+	_ = c.ShouldBindJSON(&req)
+
+	if err := h.service.DisableFactorWithStepUp(c.Request.Context(), userID, "totp", req.Password, req.Code); err != nil {
+		if errors.Is(err, ErrStepUpRequired) {
+			httpx.RespondError(c, http.StatusForbidden, "step_up_required", err.Error(), nil)
+			return
+		}
 		httpx.RespondError(c, http.StatusInternalServerError, "totp_disable_failed", err.Error(), nil)
 		return
 	}
@@ -189,7 +205,8 @@ func (h *Handler) VerifyEmail(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.ConfirmEmailSetup(c.Request.Context(), userID, req.Code); err != nil {
+	sessionID := getSessionID(c)
+	if err := h.service.ConfirmEmailSetup(c.Request.Context(), userID, req.Code, sessionID); err != nil {
 		switch {
 		case errors.Is(err, ErrServiceUnavailable):
 			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa verification temporarily unavailable", nil)
@@ -229,7 +246,14 @@ func (h *Handler) DisableEmail(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.DisableFactor(c.Request.Context(), userID, "email"); err != nil {
+	var req DisableFactorRequest
+	_ = c.ShouldBindJSON(&req)
+
+	if err := h.service.DisableFactorWithStepUp(c.Request.Context(), userID, "email", req.Password, req.Code); err != nil {
+		if errors.Is(err, ErrStepUpRequired) {
+			httpx.RespondError(c, http.StatusForbidden, "step_up_required", err.Error(), nil)
+			return
+		}
 		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_disable_failed", err.Error(), nil)
 		return
 	}
@@ -252,4 +276,16 @@ func getUserID(c *gin.Context) (uuid.UUID, error) {
 		return uuid.Nil, http.ErrNoCookie
 	}
 	return uuid.Parse(val.(string))
+}
+
+func getSessionID(c *gin.Context) uuid.UUID {
+	val, ok := c.Get(ctxkeys.SessionIDKey)
+	if !ok {
+		return uuid.Nil
+	}
+	id, err := uuid.Parse(val.(string))
+	if err != nil {
+		return uuid.Nil
+	}
+	return id
 }

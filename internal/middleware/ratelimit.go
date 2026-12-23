@@ -90,6 +90,31 @@ end
 return {allowed, math.floor(tokens), retry_after}
 `)
 
+var redisTokenBucketRefundScript = redis.NewScript(`
+local key = KEYS[1]
+local capacity = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local now_ms = tonumber(ARGV[3])
+local ttl_sec = tonumber(ARGV[4])
+
+local data = redis.call("HMGET", key, "tokens", "last_ms")
+local tokens = tonumber(data[1])
+local last_ms = tonumber(data[2])
+
+if tokens == nil or last_ms == nil then
+	tokens = capacity
+	last_ms = now_ms
+else
+	local elapsed = math.max(0, (now_ms - last_ms) / 1000.0)
+	tokens = math.min(capacity, tokens + (elapsed * rate) + 1.0)
+	last_ms = now_ms
+end
+
+redis.call("HSET", key, "tokens", tokens, "last_ms", last_ms)
+redis.call("EXPIRE", key, ttl_sec)
+return math.floor(tokens)
+`)
+
 // KeyExtractor defines a function that extracts a rate limiting key from the context.
 // It returns the key and a boolean indicating if the key was found.
 type KeyExtractor func(c *gin.Context) (string, bool)
@@ -139,6 +164,16 @@ func (tb *TokenBucket) eval(consume bool) RateLimitDecision {
 // Take attempts to take a token from the bucket. Returns true if successful.
 func (tb *TokenBucket) Take() bool {
 	return tb.eval(true).Allowed
+}
+
+func (tb *TokenBucket) refund() {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	now := time.Now()
+	elapsed := math.Max(0, now.Sub(tb.lastRefill).Seconds())
+	tb.tokens = math.Min(tb.capacity, tb.tokens+(elapsed*tb.refillRate)+1.0)
+	tb.lastRefill = now
 }
 
 type limiterEntry struct {
@@ -277,6 +312,54 @@ func (rl *RateLimiter) Peek(ctx context.Context, name string, key string, limit 
 	return rl.evalBucket(ctx, name, key, limit, window, false)
 }
 
+// Refund returns 1 previously reserved token (capped at capacity) when a request succeeds.
+func (rl *RateLimiter) Refund(ctx context.Context, name string, key string, limit int, window time.Duration) {
+	if rl == nil || limit <= 0 || window <= 0 {
+		return
+	}
+	capacity := float64(limit)
+	rate := float64(limit) / window.Seconds()
+	if rl.redis != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ttlSec := int(math.Ceil(window.Seconds())) * 2
+		if ttlSec < 60 {
+			ttlSec = 60
+		}
+		_ = redisTokenBucketRefundScript.Run(
+			ctx,
+			rl.redis,
+			[]string{name + ":" + key},
+			capacity,
+			rate,
+			time.Now().UnixMilli(),
+			ttlSec,
+		).Err()
+		return
+	}
+	store := rl.getStore(name, capacity, rate)
+	store.mu.Lock()
+	if entry, ok := store.entries[key]; ok {
+		entry.lastUsed = time.Now()
+		entry.bucket.refund()
+	}
+	store.mu.Unlock()
+}
+
+// MaxBodyBytes enforces a global upper bound on incoming HTTP request bodies.
+func MaxBodyBytes(limit int64) gin.HandlerFunc {
+	if limit <= 0 {
+		limit = maxInspectBodyBytes
+	}
+	return func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
+		c.Next()
+	}
+}
+
 // AbortIfDenied writes a consistent 503 (Redis unavailable) or 429 (rate limited)
 // response and aborts the Gin context when the decision is not allowed.
 func AbortIfDenied(c *gin.Context, d RateLimitDecision, rateLimitMsg string) bool {
@@ -364,11 +447,13 @@ func readBoundedBody(c *gin.Context) ([]byte, bool) {
 	limited := io.LimitReader(c.Request.Body, maxInspectBodyBytes+1)
 	bodyBytes, err := io.ReadAll(limited)
 	if err != nil {
+		httpx.RespondError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large", nil)
+		c.Abort()
 		return nil, false
 	}
 	if int64(len(bodyBytes)) > maxInspectBodyBytes {
-		// Restore full unread stream without buffering unbounded data
-		c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(bodyBytes), c.Request.Body))
+		httpx.RespondError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large", nil)
+		c.Abort()
 		return nil, false
 	}
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
@@ -515,6 +600,9 @@ func (rl *RateLimiter) RateLimitIfKey(name string, limit int, window time.Durati
 				found = true
 				break
 			}
+			if c.IsAborted() {
+				return
+			}
 		}
 		if !found {
 			c.Next()
@@ -530,12 +618,12 @@ func (rl *RateLimiter) RateLimitIfKey(name string, limit int, window time.Durati
 	}
 }
 
-// FailureRateLimit enforces an outcome-based token bucket:
-//   - Before the handler runs, it checks whether the bucket is exhausted (without consuming a token).
-//   - After the handler runs, it consumes a token ONLY if isFailure(c) returns true.
+// FailureRateLimit enforces an outcome-based token bucket using atomic reserve-then-refund:
+//   - Before the handler runs, it atomically reserves 1 token via Allow so concurrent bursts cannot bypass the quota.
+//   - After the handler runs, if !isFailure(c), it refunds the reserved token (capped at capacity).
 //
-// Successful requests never burn the failure quota, making this NAT-safe while still blocking
-// credential stuffing and brute-force attacks.
+// Successful requests never burn the failure quota, making this NAT-safe while blocking
+// concurrent credential-stuffing and brute-force bursts.
 func (rl *RateLimiter) FailureRateLimit(name string, limit int, window time.Duration, isFailure func(*gin.Context) bool, extractors ...KeyExtractor) gin.HandlerFunc {
 	if limit <= 0 || window <= 0 {
 		return func(c *gin.Context) { c.Next() }
@@ -550,24 +638,26 @@ func (rl *RateLimiter) FailureRateLimit(name string, limit int, window time.Dura
 				found = true
 				break
 			}
+			if c.IsAborted() {
+				return
+			}
 		}
 		if !found {
 			c.Next()
 			return
 		}
 
-		peek := rl.Peek(c.Request.Context(), name, key, limit, window)
-		if AbortIfDenied(c, peek, "too many failed attempts, please try again later") {
+		decision := rl.Allow(c.Request.Context(), name, key, limit, window)
+		if AbortIfDenied(c, decision, "too many failed attempts, please try again later") {
 			return
 		}
 
 		c.Next()
 
-		if isFailure != nil && isFailure(c) {
-			decision := rl.Allow(c.Request.Context(), name, key, limit, window)
-			if !decision.ServiceUnavailable {
-				WriteRateLimitHeaders(c, decision)
-			}
+		if isFailure == nil || !isFailure(c) {
+			rl.Refund(c.Request.Context(), name, key, limit, window)
+		} else if !decision.ServiceUnavailable {
+			WriteRateLimitHeaders(c, decision)
 		}
 	}
 }

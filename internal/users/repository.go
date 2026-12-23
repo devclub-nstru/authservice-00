@@ -93,9 +93,15 @@ func (r *Repository) ConfirmPendingEmail(ctx context.Context, userID uuid.UUID, 
 	query := `
 		UPDATE users
 		SET email = $2, pending_email = NULL, email_verified = true, updated_at = $3
-		WHERE id = $1`
-	_, err := r.db.Exec(ctx, query, userID, newEmail, time.Now())
-	return err
+		WHERE id = $1 AND pending_email = $2`
+	tag, err := r.db.Exec(ctx, query, userID, newEmail, time.Now())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return nil
 }
 
 func (r *Repository) SetPassword(ctx context.Context, userID uuid.UUID, hash string, enabled bool) error {

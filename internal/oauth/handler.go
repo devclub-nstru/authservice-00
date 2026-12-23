@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+const oauthStateCookieName = "kael_oauth_state"
 
 type Handler struct {
 	svc      *Service
@@ -124,13 +127,44 @@ func (h *Handler) start(c *gin.Context, provider string, mode string, userID *uu
 	txID := c.Query("tx")
 	keepActive := c.Query("keep_active") == "1" || c.Query("keep_active") == "true"
 
-	url, err := h.svc.StartAuth(c.Request.Context(), provider, mode, userID, deviceID, ipAddress, userAgent, txID, keepActive)
+	authURL, state, err := h.svc.StartAuth(c.Request.Context(), provider, mode, userID, deviceID, ipAddress, userAgent, txID, keepActive)
 	if err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "oauth_start_failed", err.Error(), nil)
 		return
 	}
 
-	httpx.Respond(c, http.StatusOK, gin.H{"auth_url": url})
+	h.setOAuthStateCookie(c, state)
+	httpx.Respond(c, http.StatusOK, gin.H{"auth_url": authURL})
+}
+
+func (h *Handler) setOAuthStateCookie(c *gin.Context, state string) {
+	maxAge := int(h.cfg.OAuthStateTTL.Seconds())
+	if maxAge <= 0 {
+		maxAge = 600
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oauthStateCookieName,
+		Value:    state,
+		Path:     "/oauth",
+		Domain:   h.cfg.SessionCookieDomain,
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   h.cfg.SessionCookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (h *Handler) clearOAuthStateCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oauthStateCookieName,
+		Value:    "",
+		Path:     "/oauth",
+		Domain:   h.cfg.SessionCookieDomain,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   h.cfg.SessionCookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func (h *Handler) callback(c *gin.Context, provider string) {
@@ -138,33 +172,56 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 	state := c.Query("state")
 	redirect := true // Always redirect back to frontend
 
+	cookieState, _ := c.Cookie(oauthStateCookieName)
+	h.clearOAuthStateCookie(c)
+
 	if code == "" || state == "" {
 		h.renderCallback(c, redirect, "missing_code", "missing oauth code", nil)
 		return
 	}
+	if cookieState == "" || subtle.ConstantTimeCompare([]byte(cookieState), []byte(state)) != 1 {
+		h.renderCallback(c, redirect, "oauth_state_mismatch", "oauth state mismatch", nil)
+		return
+	}
 
-	result, err := h.svc.HandleCallback(c.Request.Context(), provider, code, state)
+	// Resolve any active authenticated browser session so ModeLink binds to the callback caller
+	var callbackUserID *uuid.UUID
+	callbackDeviceID := sessions.ReadDeviceCookie(c, h.cfg)
+	if h.sessions != nil && callbackDeviceID != "" {
+		if accessToken := sessions.ReadAccessTokenCookie(c, h.cfg); accessToken != "" {
+			if sess, err := h.sessions.ValidateAccess(c.Request.Context(), accessToken, callbackDeviceID); err == nil && sess != nil {
+				uid := sess.UserID
+				callbackUserID = &uid
+			}
+		}
+	}
+
+	result, err := h.svc.HandleCallback(c.Request.Context(), provider, code, state, callbackUserID)
 	if err != nil {
-		h.audit.Record(c.Request.Context(), audit.Event{
-			Action:    audit.ActionLoginFailed,
-			Status:    audit.StatusFailure,
-			IPAddress: c.ClientIP(),
-			UserAgent: c.GetHeader("User-Agent"),
-			Metadata:  map[string]any{"provider": provider, "reason": err.Error()},
-		})
+		if h.audit != nil {
+			h.audit.Record(c.Request.Context(), audit.Event{
+				Action:    audit.ActionLoginFailed,
+				Status:    audit.StatusFailure,
+				IPAddress: c.ClientIP(),
+				UserAgent: c.GetHeader("User-Agent"),
+				Metadata:  map[string]any{"provider": provider, "reason": err.Error()},
+			})
+		}
 		h.renderCallback(c, redirect, "oauth_failed", err.Error(), nil)
 		return
 	}
 	if result.Mode == ModeLink {
 		uid := result.User.ID
-		h.audit.Record(c.Request.Context(), audit.Event{
-			ActorUserID: &uid,
-			Action:      "oauth.linked",
-			Status:      audit.StatusSuccess,
-			IPAddress:   c.ClientIP(),
-			UserAgent:   c.GetHeader("User-Agent"),
-			Metadata:    map[string]any{"provider": provider},
-		})
+		if h.audit != nil {
+			h.audit.Record(c.Request.Context(), audit.Event{
+				ActorUserID: &uid,
+				Action:      "oauth.linked",
+				Status:      audit.StatusSuccess,
+				IPAddress:   c.ClientIP(),
+				UserAgent:   c.GetHeader("User-Agent"),
+				Metadata:    map[string]any{"provider": provider},
+			})
+		}
 		payload := gin.H{
 			"linked":   true,
 			"provider": provider,
@@ -177,7 +234,13 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 		return
 	}
 
-	loginResult, err := h.auth.CompleteLogin(c.Request.Context(), result.User, result.DeviceID, result.IPAddress, result.UserAgent)
+	// Prefer the callback browser's own device ID to prevent device-ID fixation across browsers.
+	effectiveDeviceID := callbackDeviceID
+	if effectiveDeviceID == "" {
+		effectiveDeviceID = result.DeviceID
+	}
+
+	loginResult, err := h.auth.CompleteLogin(c.Request.Context(), result.User, effectiveDeviceID, result.IPAddress, result.UserAgent)
 	if err != nil {
 		uid := result.User.ID
 		h.audit.Record(c.Request.Context(), audit.Event{

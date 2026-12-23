@@ -64,9 +64,18 @@ func (r *Repository) ListEnabled(ctx context.Context, userID uuid.UUID) ([]Facto
 func (r *Repository) Disable(ctx context.Context, userID uuid.UUID, factorType string) error {
 	query := `
 		UPDATE mfa_factors
-		SET enabled = false, updated_at = $3
+		SET enabled = false, secret_encrypted = NULL, updated_at = $3
 		WHERE user_id = $1 AND factor_type = $2`
 	_, err := r.db.Exec(ctx, query, userID, factorType, time.Now())
+	return err
+}
+
+func (r *Repository) InvalidatePendingChallenges(ctx context.Context, userID uuid.UUID) error {
+	query := `
+		UPDATE mfa_challenges
+		SET consumed_at = $2
+		WHERE user_id = $1 AND consumed_at IS NULL`
+	_, err := r.db.Exec(ctx, query, userID, time.Now())
 	return err
 }
 

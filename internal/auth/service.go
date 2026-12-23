@@ -572,6 +572,9 @@ func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID 
 	}
 	if consumed.TargetEmail != nil && *consumed.TargetEmail != "" {
 		if err := s.usersRepo.ConfirmPendingEmail(ctx, consumed.UserID, *consumed.TargetEmail); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, tokens.ErrTokenInvalid
+			}
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 				return nil, ErrUserExists

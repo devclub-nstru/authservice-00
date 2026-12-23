@@ -283,7 +283,8 @@ func (h *Handler) Logout(c *gin.Context) {
 	}
 
 	// Auto-switch to the next remaining active account in this browser, if any.
-	if h.sessions != nil && deviceID != "" {
+	// Guard on targetUserID != uuid.Nil so an unidentified logout never auto-switches back into itself.
+	if targetUserID != uuid.Nil && h.sessions != nil && deviceID != "" {
 		for _, entry := range entries {
 			if entry.UserID == targetUserID.String() {
 				continue
@@ -574,6 +575,13 @@ func (h *Handler) readJarHydrated(c *gin.Context, deviceID string) ([]sessions.A
 	if accessToken := sessions.ReadAccessTokenCookie(c, h.cfg); accessToken != "" {
 		if sess, err := h.sessions.ValidateAccess(c.Request.Context(), accessToken, deviceID); err == nil {
 			activeSess = sess
+		}
+	}
+	if activeSess == nil {
+		if refreshToken := sessions.ReadRefreshTokenCookie(c, h.cfg); refreshToken != "" {
+			if sess, err := h.sessions.ValidateRefreshSession(c.Request.Context(), refreshToken, deviceID); err == nil {
+				activeSess = sess
+			}
 		}
 	}
 

@@ -82,6 +82,15 @@ func (r *Repository) CreateEmailChangeVerification(ctx context.Context, userID u
 	return err
 }
 
+func (r *Repository) RevokePendingEmailChangeTokensTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
+	query := `
+		UPDATE email_verification_tokens
+		SET used_at = $2
+		WHERE user_id = $1 AND target_email IS NOT NULL AND used_at IS NULL`
+	_, err := tx.Exec(ctx, query, userID, time.Now())
+	return err
+}
+
 func (r *Repository) CreateEmailChangeVerificationTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time) error {
 	query := `
 		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, target_email)

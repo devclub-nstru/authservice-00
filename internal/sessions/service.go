@@ -335,7 +335,7 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 	}
 
 	now := time.Now()
-	if now.After(session.ExpiresAt) {
+	if now.After(session.ExpiresAt) || (s.cfg.SessionIdleTTL > 0 && now.Sub(session.LastSeenAt) > s.cfg.SessionIdleTTL) {
 		_ = s.repo.RevokeByIDInternalTx(ctx, tx, session.ID, now)
 		_ = tx.Commit(ctx)
 		return nil, nil, ErrSessionExpired
@@ -360,6 +360,55 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 	}
 
 	return session, pair, nil
+}
+
+// ValidateRefreshSession resolves an active session from a valid refresh token cookie
+// without rotating it (used by logout flows when the short-lived access token has expired).
+func (s *Service) ValidateRefreshSession(ctx context.Context, refreshToken string, cookieDeviceID string) (*Session, error) {
+	if s.repo == nil || refreshToken == "" || cookieDeviceID == "" {
+		return nil, ErrSessionInvalid
+	}
+
+	claims, err := VerifyTokenWithKeyRing(s.keyRing, refreshToken, TokenTypeRefresh)
+	if err != nil {
+		if errors.Is(err, ErrTokenExpired) {
+			return nil, ErrSessionExpired
+		}
+		return nil, ErrSessionInvalid
+	}
+
+	if subtle.ConstantTimeCompare([]byte(claims.DeviceID), []byte(cookieDeviceID)) != 1 {
+		return nil, ErrDeviceMismatch
+	}
+
+	sessionID, err := uuid.Parse(claims.Sid)
+	if err != nil {
+		return nil, ErrSessionInvalid
+	}
+	userID, err := uuid.Parse(claims.Sub)
+	if err != nil {
+		return nil, ErrSessionInvalid
+	}
+
+	session, err := s.repo.FindByID(ctx, sessionID)
+	if err != nil {
+		return nil, ErrSessionInvalid
+	}
+
+	if session.ID != sessionID || session.UserID != userID || !session.IsActive || session.RevokedAt != nil {
+		return nil, ErrSessionInvalid
+	}
+
+	if subtle.ConstantTimeCompare([]byte(session.DeviceID), []byte(cookieDeviceID)) != 1 {
+		return nil, ErrDeviceMismatch
+	}
+
+	hash := security.HashToken(refreshToken)
+	if subtle.ConstantTimeCompare([]byte(session.TokenHash), []byte(hash)) != 1 {
+		return nil, ErrSessionInvalid
+	}
+
+	return session, nil
 }
 
 func (s *Service) mintTokenPair(userID uuid.UUID, sessionID uuid.UUID, deviceID string, now time.Time, refreshTTL time.Duration) (*TokenPair, error) {

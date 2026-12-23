@@ -964,6 +964,15 @@ func (s *Service) Logout(ctx context.Context, accessToken string) error {
 	if err != nil {
 		return ErrTokenInvalid
 	}
+	if token.RevokedAt != nil || time.Now().After(token.AccessExpiresAt) {
+		return ErrTokenInvalid
+	}
+	if token.SessionID != uuid.Nil {
+		active, err := s.repo.IsSessionNotRevoked(ctx, token.SessionID)
+		if err != nil || !active {
+			return ErrTokenInvalid
+		}
+	}
 	return s.repo.RevokeTokensByUserAndClient(ctx, token.UserID, token.ClientPK)
 }
 
@@ -1296,12 +1305,7 @@ func (s *Service) enqueueBackChannelLogout(ctx context.Context, clientID string,
 }
 
 func isRestrictedIP(ip net.IP) bool {
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	return security.IsRestrictedIP(ip)
 }
 
 func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {

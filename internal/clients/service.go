@@ -12,7 +12,6 @@ import (
 	"kael/internal/users"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -254,32 +253,9 @@ func (s *Service) AddMember(ctx context.Context, clientPK uuid.UUID, ownerID uui
 		role = "member"
 	}
 
-	user, err := s.usersRepo.FindByEmail(ctx, normalizedEmail)
-	if err == nil {
-		membership, err := s.repo.AddMember(ctx, clientPK, user.ID, role)
-		if err != nil {
-			return nil, ErrAlreadyMember
-		}
-		// Clean up any stale pending invite for this email
-		_ = s.repo.DeleteAllowedEmailByAddress(ctx, clientPK, normalizedEmail)
-
-		return &AddMemberResponse{
-			Status: "active",
-			Member: &MemberProfile{
-				UserID:    user.ID,
-				Email:     user.Email,
-				Name:      user.Name,
-				AvatarURL: user.AvatarURL,
-				Role:      membership.Role,
-				JoinedAt:  membership.CreatedAt,
-			},
-		}, nil
-	}
-
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
-	}
-
+	// Always create a pending pre-authorization without probing global users or
+	// attaching an unsolicited client_memberships row; OIDC authorization promotes
+	// the invite once the target user actively signs in and consents.
 	invite, err := s.repo.AddAllowedEmail(ctx, clientPK, normalizedEmail, role)
 	if err != nil {
 		return nil, ErrAlreadyMember
@@ -343,12 +319,7 @@ func isLoopbackHost(host string) bool {
 }
 
 func isPrivateOrRestrictedIP(ip net.IP) bool {
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	return security.IsRestrictedIP(ip)
 }
 
 func validateRedirectURI(rawURI string) error {

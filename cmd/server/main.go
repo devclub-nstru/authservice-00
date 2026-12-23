@@ -93,6 +93,7 @@ func main() {
 	if err != nil {
 		log.Fatal("Unable to initialize mfa service:", err)
 	}
+	mfaService.SetSessionRevoker(sessionsService)
 	rbacService := rbac.NewService(rbacRepo, usersRepo)
 	rbacHandler := rbac.NewHandler(rbacService)
 
@@ -127,8 +128,9 @@ func main() {
 		log.Fatal("Failed to configure trusted proxies:", err)
 	}
 	r.Use(middleware.SecurityHeaders())
+	r.Use(middleware.MaxBodyBytes(1 << 20))
 	r.Use(middleware.CORS(cfg, redisClient, pool))
-	health.RegisterRoutes(r, pool)
+	health.RegisterRoutes(r, pool, cfg, rateLimiter)
 	auth.RegisterRoutes(r, authHandler, cfg, sessionsService, rateLimiter)
 	oauth.RegisterRoutes(r, oauthHandler, cfg, sessionsService, rateLimiter)
 	sessions.RegisterRoutes(r, sessionsHandler, middleware.RequireSession(cfg, sessionsService, rateLimiter),

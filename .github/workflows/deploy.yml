@@ -33,6 +33,7 @@ jobs:
           ENV_FILE: ${{ secrets.ENV }}
           OIDC_PRIVATE_KEY: ${{ secrets.OIDC_PRIVATE_KEY }}
           OIDC_PREVIOUS_PUBLIC_KEY: ${{ secrets.OIDC_PREVIOUS_PUBLIC_KEY }}
+          TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
 
@@ -48,15 +49,21 @@ jobs:
             -o StrictHostKeyChecking=yes
             -o ConnectTimeout=15)
 
-          # Upload production environment file.
+          # Validate TARGET_SHA is an exact 40-char hex commit SHA.
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid TARGET_SHA: $TARGET_SHA" >&2
+            exit 1
+          fi
+
+          # Upload production environment file with restrictive umask.
           "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'mkdir -p ~/projects'
           printf '%s\n' "$ENV_FILE" |
-            "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'cat > ~/projects/.kael.env'
+            "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'umask 077 && cat > ~/projects/.kael.env'
 
           # Upload primary OIDC RS256 private key if provided via GitHub Secrets.
           if [ -n "${OIDC_PRIVATE_KEY:-}" ]; then
             printf '%s\n' "$OIDC_PRIVATE_KEY" |
-              "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'cat > ~/projects/.kael.oidc_private.pem'
+              "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'umask 077 && cat > ~/projects/.kael.oidc_private.pem'
           fi
 
           # Upload optional previous OIDC public key for zero-downtime key rotation.
@@ -71,9 +78,10 @@ jobs:
           # Deploy on the VPS.
           # Wrapped in main() so bash reads the full script before running anything;
           # otherwise a command reading stdin can swallow the rest of the script.
-          "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" 'bash -s' <<'REMOTE'
+          "${SSH[@]}" "${VPS_USER}@${VPS_HOST}" "bash -s -- '$TARGET_SHA'" <<'REMOTE'
           main() {
           set -Eeuo pipefail
+          local TARGET_SHA="$1"
 
           cd ~/projects
 
@@ -82,8 +90,8 @@ jobs:
           fi
 
           cd kael
-          git fetch origin main
-          git reset --hard origin/main
+          git fetch --no-tags origin "$TARGET_SHA"
+          git reset --hard "$TARGET_SHA"
 
           mv ~/projects/.kael.env .env
           chmod 600 .env

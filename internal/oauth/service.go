@@ -71,13 +71,13 @@ func NewService(cfg *config.Config, repo *Repository, usersRepo *users.Repositor
 	}
 }
 
-func (s *Service) StartAuth(ctx context.Context, provider string, mode string, userID *uuid.UUID, deviceID string, ipAddress string, userAgent string, txID string, keepActive bool) (string, error) {
+func (s *Service) StartAuth(ctx context.Context, provider string, mode string, userID *uuid.UUID, deviceID string, ipAddress string, userAgent string, txID string, keepActive bool) (string, string, error) {
 	state, err := security.GenerateToken(16)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if s.redis == nil {
-		return "", errors.New("redis not configured")
+		return "", "", errors.New("redis not configured")
 	}
 
 	payload := map[string]string{
@@ -101,24 +101,24 @@ func (s *Service) StartAuth(ctx context.Context, provider string, mode string, u
 
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	key := s.stateKey(state)
 	if err := s.redis.Set(ctx, key, encoded, s.cfg.OAuthStateTTL).Err(); err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	config, err := s.oauthConfig(provider)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	url := config.AuthCodeURL(state, oauth2.AccessTypeOffline)
-	return url, nil
+	return url, state, nil
 }
 
-func (s *Service) HandleCallback(ctx context.Context, provider string, code string, state string) (*CallbackResult, error) {
+func (s *Service) HandleCallback(ctx context.Context, provider string, code string, state string, callbackUserID *uuid.UUID) (*CallbackResult, error) {
 	statePayload, err := s.consumeState(ctx, state)
 	if err != nil {
 		return nil, err
@@ -126,6 +126,17 @@ func (s *Service) HandleCallback(ctx context.Context, provider string, code stri
 
 	if statePayload["provider"] != provider {
 		return nil, ErrOAuthStateInvalid
+	}
+
+	mode := statePayload["mode"]
+	if mode == ModeLink {
+		userID, err := uuid.Parse(statePayload["user_id"])
+		if err != nil {
+			return nil, ErrOAuthStateInvalid
+		}
+		if callbackUserID == nil || *callbackUserID != userID {
+			return nil, ErrOAuthStateInvalid
+		}
 	}
 
 	config, err := s.oauthConfig(provider)
@@ -146,7 +157,6 @@ func (s *Service) HandleCallback(ctx context.Context, provider string, code stri
 		return nil, errors.New("oauth provider did not return email")
 	}
 
-	mode := statePayload["mode"]
 	if mode == ModeLink {
 		userID, err := uuid.Parse(statePayload["user_id"])
 		if err != nil {
@@ -201,7 +211,7 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 			return nil, false, err
 		}
 		if !user.EmailVerified && userInfo.EmailVerified {
-			claimed, err := s.repo.ClaimUnverifiedUser(ctx, user.ID)
+			claimed, err := s.repo.ClaimUnverifiedUser(ctx, user.ID, account.ID)
 			if err != nil {
 				return nil, false, err
 			}

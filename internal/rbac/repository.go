@@ -159,11 +159,8 @@ func (r *Repository) CreateGroup(ctx context.Context, clientID uuid.UUID, name s
 		return nil, err
 	}
 
-	for _, pID := range permIDs {
-		_, err := tx.Exec(ctx, `INSERT INTO client_permission_group_items (group_id, permission_id) VALUES ($1, $2)`, g.ID, pID)
-		if err != nil {
-			return nil, err
-		}
+	if err := insertScopedGroupItemsTx(ctx, tx, clientID, g.ID, permIDs); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -194,10 +191,10 @@ func (r *Repository) GetGroupByID(ctx context.Context, clientID, groupID uuid.UU
 		SELECT p.id, p.client_id, p.name, p.value, p.description, p.created_at, p.updated_at
 		FROM client_permission_group_items item
 		JOIN client_permissions p ON item.permission_id = p.id
-		WHERE item.group_id = $1
+		WHERE item.group_id = $1 AND p.client_id = $2
 		ORDER BY p.name ASC, p.value ASC`
 
-	rows, err := r.db.Query(ctx, queryPerms, g.ID)
+	rows, err := r.db.Query(ctx, queryPerms, g.ID, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +272,14 @@ func (r *Repository) UpdateGroup(ctx context.Context, clientID, groupID uuid.UUI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var lockedID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM client_permission_groups WHERE id = $1 AND client_id = $2 FOR UPDATE`, groupID, clientID).Scan(&lockedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrGroupNotFound
+		}
+		return nil, err
+	}
+
 	if name != nil {
 		_, err := tx.Exec(ctx, `UPDATE client_permission_groups SET name = $3, updated_at = $4 WHERE id = $1 AND client_id = $2`, groupID, clientID, *name, time.Now())
 		if err != nil {
@@ -293,11 +298,8 @@ func (r *Repository) UpdateGroup(ctx context.Context, clientID, groupID uuid.UUI
 		if err != nil {
 			return nil, err
 		}
-		for _, pID := range permIDs {
-			_, err := tx.Exec(ctx, `INSERT INTO client_permission_group_items (group_id, permission_id) VALUES ($1, $2)`, groupID, pID)
-			if err != nil {
-				return nil, err
-			}
+		if err := insertScopedGroupItemsTx(ctx, tx, clientID, groupID, permIDs); err != nil {
+			return nil, err
 		}
 	}
 
@@ -306,6 +308,33 @@ func (r *Repository) UpdateGroup(ctx context.Context, clientID, groupID uuid.UUI
 	}
 
 	return r.GetGroupByID(ctx, clientID, groupID)
+}
+
+func insertScopedGroupItemsTx(ctx context.Context, tx pgx.Tx, clientID, groupID uuid.UUID, permIDs []uuid.UUID) error {
+	if len(permIDs) == 0 {
+		return nil
+	}
+	seen := make(map[uuid.UUID]struct{}, len(permIDs))
+	unique := make([]uuid.UUID, 0, len(permIDs))
+	for _, id := range permIDs {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO client_permission_group_items (group_id, permission_id)
+		SELECT $1, p.id
+		FROM client_permissions p
+		WHERE p.client_id = $2 AND p.id = ANY($3)
+		ON CONFLICT DO NOTHING`, groupID, clientID, unique)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != int64(len(unique)) {
+		return ErrPermissionNotFound
+	}
+	return nil
 }
 
 func (r *Repository) DeleteGroup(ctx context.Context, clientID, groupID uuid.UUID) error {
@@ -471,10 +500,10 @@ func (r *Repository) GetUserPermissions(ctx context.Context, clientID uuid.UUID,
 		SELECT DISTINCT p.id, p.client_id, p.name, p.value, p.description, p.created_at, p.updated_at
 		FROM client_permission_group_items item
 		JOIN client_permissions p ON item.permission_id = p.id
-		WHERE item.group_id = ANY($1)
+		WHERE item.group_id = ANY($1) AND p.client_id = $2
 		ORDER BY p.name ASC, p.value ASC`
 
-	rowsPerms, err := r.db.Query(ctx, queryPerms, groupIDs)
+	rowsPerms, err := r.db.Query(ctx, queryPerms, groupIDs, clientID)
 	if err != nil {
 		return nil, err
 	}

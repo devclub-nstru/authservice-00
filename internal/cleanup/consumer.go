@@ -126,8 +126,8 @@ func (c *Consumer) handleDailyCleanup(ctx context.Context, _ *asynq.Task) error 
 
 	outboxDeleted, err := c.execDelete(ctx, `
 		DELETE FROM outbox_events
-		WHERE published_at IS NOT NULL
-		  AND published_at < $1`,
+		WHERE (published_at IS NOT NULL AND published_at < $1)
+		   OR (published_at IS NULL AND attempts >= max_attempts AND next_attempt_at < $1)`,
 		cutoff,
 	)
 	if err != nil {

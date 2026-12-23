@@ -62,14 +62,14 @@ func (r *Repository) LinkAndClaimUnverified(ctx context.Context, account Account
 // ClaimUnverifiedUser atomically marks an unverified user as verified and wipes
 // any pre-existing password, pending email, sessions, MFA factors, and tokens.
 // Returns claimed=true when the wipe ran.
-func (r *Repository) ClaimUnverifiedUser(ctx context.Context, userID uuid.UUID) (bool, error) {
+func (r *Repository) ClaimUnverifiedUser(ctx context.Context, userID uuid.UUID, keepAccountID ...uuid.UUID) (bool, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	claimed, err := claimUnverifiedUserTx(ctx, tx, userID, time.Now())
+	claimed, err := claimUnverifiedUserTx(ctx, tx, userID, time.Now(), keepAccountID...)
 	if err != nil {
 		return false, err
 	}
@@ -80,7 +80,7 @@ func (r *Repository) ClaimUnverifiedUser(ctx context.Context, userID uuid.UUID) 
 	return claimed, nil
 }
 
-func claimUnverifiedUserTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, now time.Time) (bool, error) {
+func claimUnverifiedUserTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, now time.Time, keepAccountID ...uuid.UUID) (bool, error) {
 	var emailVerified bool
 	if err := tx.QueryRow(ctx, `SELECT email_verified FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&emailVerified); err != nil {
 		return false, err
@@ -107,8 +107,10 @@ func claimUnverifiedUserTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, now
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE email_verification_tokens
-		SET used_at = $2
-		WHERE user_id = $1 AND used_at IS NULL`, userID, now); err != nil {
+		SET used_at = COALESCE(used_at, $2),
+		    claimed_at = COALESCE(claimed_at, $2),
+		    poll_token_hash = NULL
+		WHERE user_id = $1 AND (used_at IS NULL OR claimed_at IS NULL OR poll_token_hash IS NOT NULL)`, userID, now); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -119,6 +121,15 @@ func claimUnverifiedUserTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, now
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM mfa_factors WHERE user_id = $1`, userID); err != nil {
 		return false, err
+	}
+	if len(keepAccountID) > 0 && keepAccountID[0] != uuid.Nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM oauth_accounts WHERE user_id = $1 AND id <> $2`, userID, keepAccountID[0]); err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `DELETE FROM oauth_accounts WHERE user_id = $1`, userID); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

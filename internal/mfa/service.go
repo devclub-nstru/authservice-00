@@ -31,6 +31,8 @@ var (
 	ErrInvalidCode        = errors.New("invalid mfa code")
 	ErrNotConfigured      = errors.New("mfa not configured")
 	ErrTOTPUnavailable    = errors.New("totp not configured")
+	ErrAlreadyEnabled     = errors.New("mfa factor already enabled")
+	ErrStepUpRequired     = errors.New("re-authentication required to disable mfa")
 	ErrDeviceMismatch     = errors.New("device id mismatch")
 	ErrTriggerCooldown    = errors.New("please wait before requesting another verification code")
 	ErrSetupExpired       = errors.New("verification code expired or not requested")
@@ -59,13 +61,22 @@ type ChallengeVerifyResult struct {
 	RemainingMethods []string
 }
 
+type SessionRevoker interface {
+	RevokeAllExcept(ctx context.Context, userID uuid.UUID, keepSessionID uuid.UUID) error
+}
+
 type Service struct {
-	repo    *Repository
-	users   *users.Repository
-	cfg     *config.Config
-	redis   *redis.Client
-	asynq   *asynq.Client
-	totpKey []byte
+	repo     *Repository
+	users    *users.Repository
+	cfg      *config.Config
+	redis    *redis.Client
+	asynq    *asynq.Client
+	totpKey  []byte
+	sessions SessionRevoker
+}
+
+func (s *Service) SetSessionRevoker(revoker SessionRevoker) {
+	s.sessions = revoker
 }
 
 func NewService(repo *Repository, usersRepo *users.Repository, cfg *config.Config, redisClient *redis.Client, asynqClient *asynq.Client) (*Service, error) {
@@ -113,6 +124,9 @@ func (s *Service) StartTOTPSetup(ctx context.Context, userID uuid.UUID) (string,
 	if s.totpKey == nil {
 		return "", "", ErrTOTPUnavailable
 	}
+	if existing, err := s.repo.GetFactor(ctx, userID, "totp"); err == nil && existing.Enabled {
+		return "", "", ErrAlreadyEnabled
+	}
 	user, err := s.users.FindByID(ctx, userID)
 	if err != nil {
 		return "", "", err
@@ -131,12 +145,12 @@ func (s *Service) StartTOTPSetup(ctx context.Context, userID uuid.UUID) (string,
 	return secret, url, nil
 }
 
-func (s *Service) ConfirmTOTPSetup(ctx context.Context, userID uuid.UUID, code string) error {
+func (s *Service) ConfirmTOTPSetup(ctx context.Context, userID uuid.UUID, code string, currentSessionID ...uuid.UUID) error {
 	if s.totpKey == nil {
 		return ErrTOTPUnavailable
 	}
 	factor, err := s.repo.GetFactor(ctx, userID, "totp")
-	if err != nil {
+	if err != nil || len(factor.SecretEncrypted) == 0 {
 		return ErrNotConfigured
 	}
 	secret, err := security.Decrypt(s.totpKey, factor.SecretEncrypted)
@@ -146,7 +160,13 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, userID uuid.UUID, code s
 	if !VerifyTOTP(string(secret), code) {
 		return ErrInvalidCode
 	}
-	return s.repo.Enable(ctx, userID, "totp")
+	if err := s.repo.Enable(ctx, userID, "totp"); err != nil {
+		return err
+	}
+	if s.sessions != nil && len(currentSessionID) > 0 && currentSessionID[0] != uuid.Nil {
+		_ = s.sessions.RevokeAllExcept(ctx, userID, currentSessionID[0])
+	}
+	return nil
 }
 
 func (s *Service) StartEmailSetup(ctx context.Context, userID uuid.UUID) error {
@@ -189,7 +209,7 @@ func (s *Service) StartEmailSetup(ctx context.Context, userID uuid.UUID) error {
 	return nil
 }
 
-func (s *Service) ConfirmEmailSetup(ctx context.Context, userID uuid.UUID, code string) error {
+func (s *Service) ConfirmEmailSetup(ctx context.Context, userID uuid.UUID, code string, currentSessionID ...uuid.UUID) error {
 	if s.redis == nil {
 		return ErrServiceUnavailable
 	}
@@ -233,12 +253,46 @@ func (s *Service) ConfirmEmailSetup(ctx context.Context, userID uuid.UUID, code 
 		return ErrSetupExpired
 	}
 
-	_, err = s.repo.UpsertFactor(ctx, userID, "email", nil, true)
-	return err
+	if _, err = s.repo.UpsertFactor(ctx, userID, "email", nil, true); err != nil {
+		return err
+	}
+	if s.sessions != nil && len(currentSessionID) > 0 && currentSessionID[0] != uuid.Nil {
+		_ = s.sessions.RevokeAllExcept(ctx, userID, currentSessionID[0])
+	}
+	return nil
 }
 
 func (s *Service) DisableFactor(ctx context.Context, userID uuid.UUID, factorType string) error {
-	return s.repo.Disable(ctx, userID, factorType)
+	if err := s.repo.Disable(ctx, userID, factorType); err != nil {
+		return err
+	}
+	_ = s.repo.InvalidatePendingChallenges(ctx, userID)
+	return nil
+}
+
+func (s *Service) DisableFactorWithStepUp(ctx context.Context, userID uuid.UUID, factorType string, password string, code string) error {
+	user, err := s.users.FindByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if user.PasswordEnabled && user.PasswordHash != nil {
+		if password == "" || security.ComparePassword(*user.PasswordHash, password) != nil {
+			return ErrStepUpRequired
+		}
+	} else if factorType == "totp" {
+		if s.totpKey == nil || code == "" {
+			return ErrStepUpRequired
+		}
+		factorRecord, err := s.repo.GetFactor(ctx, userID, "totp")
+		if err != nil || !factorRecord.Enabled || len(factorRecord.SecretEncrypted) == 0 {
+			return ErrNotConfigured
+		}
+		secret, err := security.Decrypt(s.totpKey, factorRecord.SecretEncrypted)
+		if err != nil || !VerifyTOTP(string(secret), code) {
+			return ErrStepUpRequired
+		}
+	}
+	return s.DisableFactor(ctx, userID, factorType)
 }
 
 // --- Login Challenges & Profile ---
@@ -349,6 +403,10 @@ func (s *Service) VerifyChallenge(ctx context.Context, challengeToken string, fa
 
 	switch factor {
 	case "email":
+		factorRecord, err := s.repo.GetFactor(ctx, challenge.UserID, "email")
+		if err != nil || !factorRecord.Enabled {
+			return nil, ErrNotConfigured
+		}
 		if challenge.EmailCodeHash == nil {
 			return nil, ErrNotConfigured
 		}
@@ -362,7 +420,7 @@ func (s *Service) VerifyChallenge(ctx context.Context, challengeToken string, fa
 			return nil, ErrNotConfigured
 		}
 		factorRecord, err := s.repo.GetFactor(ctx, challenge.UserID, "totp")
-		if err != nil {
+		if err != nil || !factorRecord.Enabled || len(factorRecord.SecretEncrypted) == 0 {
 			return nil, ErrNotConfigured
 		}
 		secret, err := security.Decrypt(s.totpKey, factorRecord.SecretEncrypted)
@@ -435,6 +493,9 @@ func (s *Service) TriggerChallenge(ctx context.Context, challengeToken string, f
 		return ErrUnsupportedFactor
 	}
 	if !containsFactor(challenge.RequiredFactors, "email") {
+		return ErrNotConfigured
+	}
+	if factorRecord, err := s.repo.GetFactor(ctx, challenge.UserID, "email"); err != nil || !factorRecord.Enabled {
 		return ErrNotConfigured
 	}
 

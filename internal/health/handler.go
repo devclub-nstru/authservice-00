@@ -1,7 +1,10 @@
 package health
 
 import (
+	"context"
+	"log"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -41,10 +44,13 @@ func (h *Handler) Health(c *gin.Context) {
 // @Failure      503  {object}  DBCheckResponse
 // @Router       /db-check [get]
 func (h *Handler) DBCheck(c *gin.Context) {
-	if err := h.db.Ping(c.Request.Context()); err != nil {
-		c.JSON(http.StatusInternalServerError, DBCheckResponse{
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	if err := h.db.Ping(ctx); err != nil {
+		log.Printf("health db-check ping failed: %v", err)
+		c.JSON(http.StatusServiceUnavailable, DBCheckResponse{
 			Status: "db down",
-			Error:  err.Error(),
+			Error:  "database unavailable",
 		})
 		return
 	}

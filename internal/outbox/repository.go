@@ -85,7 +85,7 @@ func (r *Repository) ClaimPendingTx(ctx context.Context, tx pgx.Tx, limit int) (
 func (r *Repository) MarkPublishedTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE outbox_events
-		SET published_at = NOW(), last_error = NULL
+		SET published_at = NOW(), last_error = NULL, payload = '{}'::jsonb
 		WHERE id = $1
 	`, id)
 	return err

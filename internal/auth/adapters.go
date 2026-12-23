@@ -113,6 +113,10 @@ func (s *PostgresAuthTxStore) StageEmailChangeWithEmail(ctx context.Context, use
 		_ = tx.Rollback(ctx)
 	}()
 
+	if err := s.tokensRepo.RevokePendingEmailChangeTokensTx(ctx, tx, userID); err != nil {
+		return err
+	}
+
 	if err := s.usersRepo.SetPendingEmailTx(ctx, tx, userID, targetEmail); err != nil {
 		return err
 	}

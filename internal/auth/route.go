@@ -21,6 +21,7 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 
 	// Login: high IP flood backstop + outcome-based failure buckets (never penalizes valid logins behind NAT)
 	group.POST("/login",
+		middleware.CSRFOriginCheck(cfg),
 		rl.RateLimit("rl:login:flood:ip", cfg.IPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 		rl.FailureRateLimit("rl:login:fail:ip_email", 10, 15*time.Minute, middleware.IsAuthFailure,
 			middleware.ExtractComposite(middleware.ExtractIP(), middleware.ExtractEmail())),
@@ -32,11 +33,13 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 
 	// MFA Verify/Trigger: high IP flood backstop + outcome-based failure bucket
 	group.POST("/mfa/verify",
+		middleware.CSRFOriginCheck(cfg),
 		rl.RateLimit("rl:mfa:flood:ip", cfg.IPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 		rl.FailureRateLimit("rl:mfa:fail:ip", cfg.MfaRateLimitPerMinute, 10*time.Minute, middleware.IsAuthFailure,
 			middleware.ExtractIP()),
 		handler.VerifyMFA)
 	group.POST("/mfa/trigger",
+		middleware.CSRFOriginCheck(cfg),
 		rl.RateLimit("rl:mfa_trigger:flood:ip", cfg.IPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP()),
 		rl.FailureRateLimit("rl:mfa_trigger:fail:ip", cfg.MfaRateLimitPerMinute, 10*time.Minute, middleware.IsAuthFailure,
 			middleware.ExtractIP()),
