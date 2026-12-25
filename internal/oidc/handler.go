@@ -714,11 +714,34 @@ func (h *Handler) Introspect(c *gin.Context) {
 func (h *Handler) resolveSession(c *gin.Context) (uuid.UUID, uuid.UUID, error) {
 	accessToken := sessions.ReadAccessTokenCookie(c, h.cfg)
 	deviceID := sessions.ReadDeviceCookie(c, h.cfg)
-	if accessToken == "" || deviceID == "" {
+	if deviceID == "" {
 		return uuid.Nil, uuid.Nil, ErrSessionRequired
 	}
 
-	session, err := h.sessionsService.ValidateAccess(c.Request.Context(), accessToken, deviceID)
+	if accessToken != "" {
+		session, err := h.sessionsService.ValidateAccess(c.Request.Context(), accessToken, deviceID)
+		if err == nil {
+			return session.UserID, session.ID, nil
+		}
+		if err == sessions.ErrDeviceMismatch {
+			sessions.ClearAuthCookies(c, h.cfg)
+			return uuid.Nil, uuid.Nil, ErrSessionRequired
+		}
+		if err == sessions.ErrMFAPending {
+			return uuid.Nil, uuid.Nil, ErrMFAPending
+		}
+		if err != sessions.ErrTokenExpired {
+			return uuid.Nil, uuid.Nil, ErrSessionRequired
+		}
+	}
+
+	// Access cookie missing or expired: fall back to the active refresh token cookie
+	// so OIDC authorize/consent does not falsely treat a signed-in browser as logged out.
+	refreshToken := sessions.ReadRefreshTokenCookie(c, h.cfg)
+	if refreshToken == "" {
+		return uuid.Nil, uuid.Nil, ErrSessionRequired
+	}
+	session, err := h.sessionsService.ValidateRefreshSession(c.Request.Context(), refreshToken, deviceID)
 	if err != nil {
 		if err == sessions.ErrDeviceMismatch {
 			sessions.ClearAuthCookies(c, h.cfg)
@@ -728,7 +751,6 @@ func (h *Handler) resolveSession(c *gin.Context) (uuid.UUID, uuid.UUID, error) {
 		}
 		return uuid.Nil, uuid.Nil, ErrSessionRequired
 	}
-
 	return session.UserID, session.ID, nil
 }
 
@@ -778,6 +800,13 @@ func (h *Handler) readJarHydrated(c *gin.Context) ([]sessions.AccountJarEntry, *
 	if accessToken := sessions.ReadAccessTokenCookie(c, h.cfg); accessToken != "" {
 		if sess, err := h.sessionsService.ValidateAccess(c.Request.Context(), accessToken, deviceID); err == nil {
 			activeSess = sess
+		}
+	}
+	if activeSess == nil {
+		if refreshToken := sessions.ReadRefreshTokenCookie(c, h.cfg); refreshToken != "" {
+			if sess, err := h.sessionsService.ValidateRefreshSession(c.Request.Context(), refreshToken, deviceID); err == nil {
+				activeSess = sess
+			}
 		}
 	}
 
