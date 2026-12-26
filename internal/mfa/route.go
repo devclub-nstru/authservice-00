@@ -19,7 +19,10 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 	group.POST("/totp/enable", handler.EnableTOTP)
 	group.POST("/totp/verify", handler.VerifyTOTP)
 	group.POST("/totp/disable", handler.DisableTOTP)
-	group.POST("/email/enable", handler.EnableEmail)
+	group.POST("/email/enable",
+		rl.RateLimit("rl:mfaemailenable:user_cooldown", 1, time.Minute, middleware.ExtractUser()),
+		rl.RateLimit("rl:mfaemailenable:user_hourly", cfg.PasswordResetRateLimitPerMinute, time.Hour, middleware.ExtractUser()),
+		handler.EnableEmail)
 	group.POST("/email/verify", handler.VerifyEmail)
 	group.POST("/email/disable", handler.DisableEmail)
 }

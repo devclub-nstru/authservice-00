@@ -104,5 +104,8 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, session
 	authed.DELETE("/me/clients/:id", handler.DisconnectClient)
 	authed.POST("/password/change", handler.PasswordChange)
 	authed.POST("/password/set", handler.PasswordSet)
-	authed.POST("/email/update", handler.EmailUpdate)
+	authed.POST("/email/update",
+		rl.RateLimit("rl:emailupdate:user_cooldown", 1, time.Minute, middleware.ExtractUser()),
+		rl.RateLimit("rl:emailupdate:user_hourly", cfg.PasswordResetRateLimitPerMinute, time.Hour, middleware.ExtractUser()),
+		handler.EmailUpdate)
 }

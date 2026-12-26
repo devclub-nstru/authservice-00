@@ -25,6 +25,8 @@ const (
 	maxEmailMFASetupAttempts = 5
 	maxMFAChallengeAttempts  = 5
 	mfaTriggerCooldown       = 30 * time.Second
+	mfaEmailHourlyLimit      = 10
+	mfaEmailHourlyWindow     = time.Hour
 )
 
 var (
@@ -347,6 +349,9 @@ func (s *Service) StartChallenge(ctx context.Context, userID uuid.UUID, userEmai
 
 			// Only send immediately if email is the only factor
 			if !hasOtherFactors {
+				if err := s.checkEmailOTPRateLimit(ctx, userID); err != nil {
+					return nil, err
+				}
 				if err := s.enqueueEmailOTP(ctx, userEmail, "Your login code", fmt.Sprintf("Your login code is %s", code)); err != nil {
 					return nil, err
 				}
@@ -499,15 +504,8 @@ func (s *Service) TriggerChallenge(ctx context.Context, challengeToken string, f
 		return ErrNotConfigured
 	}
 
-	if s.redis != nil {
-		cooldownKey := fmt.Sprintf("mfa:trigger:cooldown:%s", challenge.ID.String())
-		acquired, err := s.redis.SetNX(ctx, cooldownKey, "1", mfaTriggerCooldown).Result()
-		if err != nil {
-			return ErrServiceUnavailable
-		}
-		if !acquired {
-			return ErrTriggerCooldown
-		}
+	if err := s.checkEmailOTPRateLimit(ctx, challenge.UserID); err != nil {
+		return err
 	}
 
 	user, err := s.users.FindByID(ctx, challenge.UserID)
@@ -542,6 +540,34 @@ func (s *Service) enqueueEmailOTP(ctx context.Context, to string, subject string
 	}
 	_, err = s.asynq.EnqueueContext(ctx, asynq.NewTask(ques.TaskEmailOTP, data), asynq.Queue(ques.QueueDefault), asynq.MaxRetry(5))
 	return err
+}
+
+func (s *Service) checkEmailOTPRateLimit(ctx context.Context, userID uuid.UUID) error {
+	if s.redis == nil {
+		return nil
+	}
+
+	cooldownKey := fmt.Sprintf("mfa:email:cooldown:user:%s", userID.String())
+	acquired, err := s.redis.SetNX(ctx, cooldownKey, "1", mfaTriggerCooldown).Result()
+	if err != nil {
+		return ErrServiceUnavailable
+	}
+	if !acquired {
+		return ErrTriggerCooldown
+	}
+
+	hourlyKey := fmt.Sprintf("mfa:email:hourly:user:%s", userID.String())
+	count, err := s.redis.Incr(ctx, hourlyKey).Result()
+	if err != nil {
+		return ErrServiceUnavailable
+	}
+	if count == 1 {
+		_ = s.redis.Expire(ctx, hourlyKey, mfaEmailHourlyWindow).Err()
+	}
+	if count > mfaEmailHourlyLimit {
+		return ErrTriggerCooldown
+	}
+	return nil
 }
 
 func emailMFASetupKey(userID uuid.UUID) string {

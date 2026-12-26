@@ -168,5 +168,5 @@ jobs:
           dc ps -a
           docker image prune -f
           }
-          main
+          main "$@"
           REMOTE
