@@ -10,7 +10,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const refreshCookiePath = "/auth"
+const (
+	refreshCookiePath       = "/"
+	legacyRefreshCookiePath = "/auth"
+)
 
 func SetDeviceCookie(c *gin.Context, cfg *config.Config, deviceID string) {
 	if deviceID == "" {
@@ -79,6 +82,18 @@ func ClearAuthCookies(c *gin.Context, cfg *config.Config) {
 		Name:     cfg.RefreshTokenCookieName,
 		Value:    "",
 		Path:     refreshCookiePath,
+		Domain:   cfg.SessionCookieDomain,
+		HttpOnly: true,
+		Secure:   cfg.SessionCookieSecure,
+		MaxAge:   -1,
+		SameSite: sameSite,
+	})
+
+	// Clear any legacy Path=/auth refresh cookie set by earlier builds.
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     cfg.RefreshTokenCookieName,
+		Value:    "",
+		Path:     legacyRefreshCookiePath,
 		Domain:   cfg.SessionCookieDomain,
 		HttpOnly: true,
 		Secure:   cfg.SessionCookieSecure,

@@ -194,6 +194,14 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 				callbackUserID = &uid
 			}
 		}
+		if callbackUserID == nil {
+			if refreshToken := sessions.ReadRefreshTokenCookie(c, h.cfg); refreshToken != "" {
+				if sess, err := h.sessions.ValidateRefreshSession(c.Request.Context(), refreshToken, callbackDeviceID); err == nil && sess != nil {
+					uid := sess.UserID
+					callbackUserID = &uid
+				}
+			}
+		}
 	}
 
 	result, err := h.svc.HandleCallback(c.Request.Context(), provider, code, state, callbackUserID)
@@ -260,6 +268,13 @@ func (h *Handler) callback(c *gin.Context, provider string) {
 		if accessToken := sessions.ReadAccessTokenCookie(c, h.cfg); accessToken != "" {
 			if _, err := h.sessions.ValidateAccess(c.Request.Context(), accessToken, loginResult.DeviceID); err == nil {
 				hasExistingActive = true
+			}
+		}
+		if !hasExistingActive {
+			if refreshToken := sessions.ReadRefreshTokenCookie(c, h.cfg); refreshToken != "" {
+				if _, err := h.sessions.ValidateRefreshSession(c.Request.Context(), refreshToken, loginResult.DeviceID); err == nil {
+					hasExistingActive = true
+				}
 			}
 		}
 	}
