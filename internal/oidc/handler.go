@@ -449,53 +449,6 @@ func (h *Handler) UserInfo(c *gin.Context) {
 	c.JSON(http.StatusOK, info)
 }
 
-// Revoke revokes an access or refresh token
-// @Summary      Revoke Token
-// @Description  Revoke an access or refresh token (requires client authentication via HTTP Basic Auth or client_id/client_secret)
-// @Tags         oidc
-// @Accept       application/x-www-form-urlencoded
-// @Produce      json
-// @Param        token formData string true "Token to revoke"
-// @Param        client_id formData string false "Client ID (or via HTTP Basic Auth)"
-// @Param        client_secret formData string false "Client secret (or via HTTP Basic Auth)"
-// @Success      200 {object} map[string]bool
-// @Failure      400 {object} OAuth2ErrorResponse
-// @Failure      401 {object} OAuth2ErrorResponse
-// @Router       /oidc/revoke [post]
-func (h *Handler) Revoke(c *gin.Context) {
-	var req RevokeRequest
-	if err := c.ShouldBind(&req); err != nil {
-		respondOAuth2Error(c, http.StatusBadRequest, "invalid_request", err.Error())
-		return
-	}
-
-	if h.checkClientAuthFailLimit(c) {
-		return
-	}
-	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
-	client, err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret)
-	if err != nil {
-		h.recordClientAuthFailure(c)
-		h.handleOAuth2SpecError(c, err)
-		return
-	}
-	if middleware.AbortIfDeniedOAuth2(c, h.rl.Allow(c.Request.Context(), "rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute), "client rate limit exceeded") {
-		return
-	}
-	if err := h.service.Revoke(c.Request.Context(), client, req.Token); err != nil {
-		h.handleOAuth2SpecError(c, err)
-		return
-	}
-	h.audit.Record(c.Request.Context(), audit.Event{
-		Action:    audit.ActionOIDCTokenRevoked,
-		Status:    audit.StatusSuccess,
-		IPAddress: c.ClientIP(),
-		UserAgent: c.GetHeader("User-Agent"),
-		Metadata:  map[string]any{"client_id": clientID},
-	})
-	c.JSON(http.StatusOK, gin.H{"revoked": true})
-}
-
 // Logout revokes all tokens for a user-client pair
 // @Summary      OIDC Logout
 // @Description  Revoke all tokens for the client associated with the access token

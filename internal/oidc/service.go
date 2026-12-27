@@ -940,24 +940,6 @@ func (s *Service) UserInfo(ctx context.Context, accessToken string) (*UserInfoRe
 	return resp, nil
 }
 
-func (s *Service) Revoke(ctx context.Context, client *clients.Client, rawToken string) error {
-	if client == nil {
-		return ErrInvalidClient
-	}
-
-	tokenHash := security.HashToken(rawToken)
-
-	revoked, err := s.repo.RevokeTokenByAccessHashForClient(ctx, tokenHash, client.ID)
-	if err != nil {
-		return err
-	}
-	if revoked {
-		return nil
-	}
-	_, err = s.repo.RevokeTokenByRefreshHashForClient(ctx, tokenHash, client.ID)
-	return err
-}
-
 func (s *Service) Logout(ctx context.Context, accessToken string) error {
 	tokenHash := security.HashToken(accessToken)
 	token, err := s.repo.FindTokenByAccessHash(ctx, tokenHash)
@@ -1038,7 +1020,6 @@ func (s *Service) Discovery() *DiscoveryDocument {
 		AuthorizationEndpoint:              issuer + "/oidc/authorize",
 		TokenEndpoint:                      issuer + "/oidc/token",
 		UserinfoEndpoint:                   issuer + "/oidc/userinfo",
-		RevocationEndpoint:                 issuer + "/oidc/revoke",
 		IntrospectionEndpoint:              issuer + "/oidc/introspect",
 		EndSessionEndpoint:                 issuer + "/oidc/logout",
 		JWKSUri:                            issuer + "/.well-known/jwks.json",

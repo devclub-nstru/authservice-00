@@ -40,7 +40,6 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, rl *mid
 	// - Valid authenticated clients are additionally limited post-auth by client_id.
 	clientFloodRL := rl.RateLimit("rl:oidc_client:flood:ip", cfg.AuthedIPFloodRateLimitPerMinute, time.Minute, middleware.ExtractIP())
 	group.POST("/token", clientFloodRL, handler.Token)
-	group.POST("/revoke", clientFloodRL, handler.Revoke)
 	group.POST("/introspect", clientFloodRL, handler.Introspect)
 
 	// Bearer-token routes: high NAT-safe IP flood cap + failure bucket for invalid tokens

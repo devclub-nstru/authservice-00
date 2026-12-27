@@ -32,12 +32,6 @@ type UserInfoResponse struct {
 	Picture       *string `json:"picture,omitempty"`
 }
 
-type RevokeRequest struct {
-	Token        string `form:"token" json:"token" binding:"required"`
-	ClientID     string `form:"client_id" json:"client_id"`
-	ClientSecret string `form:"client_secret" json:"client_secret"`
-}
-
 type IntrospectRequest struct {
 	Token        string `form:"token" json:"token" binding:"required"`
 	ClientID     string `form:"client_id" json:"client_id"`
@@ -59,7 +53,6 @@ type DiscoveryDocument struct {
 	AuthorizationEndpoint              string   `json:"authorization_endpoint"`
 	TokenEndpoint                      string   `json:"token_endpoint"`
 	UserinfoEndpoint                   string   `json:"userinfo_endpoint"`
-	RevocationEndpoint                 string   `json:"revocation_endpoint"`
 	IntrospectionEndpoint              string   `json:"introspection_endpoint"`
 	EndSessionEndpoint                 string   `json:"end_session_endpoint"`
 	JWKSUri                            string   `json:"jwks_uri"`
