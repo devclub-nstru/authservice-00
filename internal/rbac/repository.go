@@ -348,6 +348,16 @@ func (r *Repository) DeleteGroup(ctx context.Context, clientID, groupID uuid.UUI
 	return nil
 }
 
+// IsClientMember checks whether userID is an active member of clientID.
+func (r *Repository) IsClientMember(ctx context.Context, clientID uuid.UUID, userID uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.db.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM client_memberships WHERE client_id = $1 AND user_id = $2)`,
+		clientID, userID,
+	).Scan(&exists)
+	return exists, err
+}
+
 // --- User Group Assignments & Lazy Binding ---
 
 func (r *Repository) AssignUserGroup(ctx context.Context, clientID uuid.UUID, email string, userID *uuid.UUID, groupID uuid.UUID) (*UserPermissionGroup, error) {

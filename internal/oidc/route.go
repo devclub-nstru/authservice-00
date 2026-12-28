@@ -29,6 +29,7 @@ func RegisterRoutes(r *gin.Engine, handler *Handler, cfg *config.Config, rl *mid
 	group.GET("/consent/details", browserFlood, handler.GetConsentDetails)
 	group.POST("/consent", middleware.CSRFOriginCheck(cfg), browserFlood, handler.SubmitConsent)
 	group.GET("/logout", browserFlood, handler.OIDCLogout)
+	group.GET("/logout/validate", browserFlood, handler.ValidateLogoutRedirect)
 	group.POST("/logout/client", middleware.CSRFOriginCheck(cfg), browserFlood, handler.LogoutClient)
 
 	// Confidential server-to-server OIDC routes:

@@ -323,6 +323,11 @@ func (s *Service) ValidateAndRotateRefresh(ctx context.Context, refreshToken str
 	}
 
 	if subtle.ConstantTimeCompare([]byte(session.TokenHash), []byte(hash)) != 1 {
+		// Refresh token reuse detected: revoke the entire session and notify OIDC clients.
+		now := time.Now()
+		_ = s.repo.RevokeByIDInternalTx(ctx, tx, session.ID, now)
+		_ = s.enqueueSessionRevokedTx(ctx, tx, session.UserID, session.ID)
+		_ = tx.Commit(ctx)
 		return nil, nil, ErrSessionInvalid
 	}
 
@@ -406,6 +411,25 @@ func (s *Service) ValidateRefreshSession(ctx context.Context, refreshToken strin
 	hash := security.HashToken(refreshToken)
 	if subtle.ConstantTimeCompare([]byte(session.TokenHash), []byte(hash)) != 1 {
 		return nil, ErrSessionInvalid
+	}
+
+	if session.MFAPending {
+		return nil, ErrMFAPending
+	}
+
+	if !session.EmailVerified {
+		return nil, ErrEmailNotVerified
+	}
+
+	now := time.Now()
+	if s.cfg.SessionIdleTTL > 0 && now.Sub(session.LastSeenAt) > s.cfg.SessionIdleTTL {
+		_ = s.repo.RevokeByIDInternal(ctx, session.ID)
+		return nil, ErrSessionExpired
+	}
+
+	if now.After(session.ExpiresAt) {
+		_ = s.repo.RevokeByIDInternal(ctx, session.ID)
+		return nil, ErrSessionExpired
 	}
 
 	return session, nil

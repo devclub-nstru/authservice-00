@@ -442,14 +442,16 @@ func TestSignupSuccessDuplicateAndWeakPassword(t *testing.T) {
 	if h.txStore.lastHash == "" || h.txStore.lastEmailSent.To != "alice@example.com" {
 		t.Fatalf("expected verification token and email payload to be passed to AuthTxStore")
 	}
-	if h.sync.createdUserID != user.ID || h.sync.createdEmail != "alice@example.com" {
-		t.Fatalf("expected OnUserCreated to be called for %s, got %s", user.ID, h.sync.createdUserID)
+	// Unverified signup must NOT prematurely bind pre-registration RBAC assignments.
+	if h.sync.createdUserID != uuid.Nil {
+		t.Fatalf("expected OnUserCreated NOT to be called before email verification, got %s", h.sync.createdUserID)
 	}
 
 	// Duplicate email returns ErrUserExists
 	if _, err := h.svc.Signup(ctx, SignupRequest{Email: "alice@example.com", Password: "StrongPassword123!"}, "dev-1"); !errors.Is(err, ErrUserExists) {
 		t.Fatalf("expected ErrUserExists, got %v", err)
 	}
+	_ = user
 }
 
 func TestLoginAndCompleteLoginStates(t *testing.T) {

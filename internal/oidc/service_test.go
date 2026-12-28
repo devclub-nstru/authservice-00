@@ -255,3 +255,21 @@ func TestNewServiceRequiresOIDCPrivateKeyPath(t *testing.T) {
 		t.Fatal("expected NewService to fail when OIDCPrivateKeyPath is empty")
 	}
 }
+
+func TestValidateAndNormalizeScopes(t *testing.T) {
+	got, err := validateAndNormalizeScopes("")
+	if err != nil || got != "openid profile email" {
+		t.Fatalf("empty scope: got (%q, %v), want (\"openid profile email\", nil)", got, err)
+	}
+
+	got, err = validateAndNormalizeScopes("openid email openid")
+	if err != nil || got != "openid email" {
+		t.Fatalf("valid scopes: got (%q, %v), want (\"openid email\", nil)", got, err)
+	}
+
+	for _, bad := range []string{"openid admin", "read:billing", "openid profile write:all"} {
+		if _, err := validateAndNormalizeScopes(bad); err == nil {
+			t.Errorf("expected error for unsupported scope %q, got nil", bad)
+		}
+	}
+}

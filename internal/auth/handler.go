@@ -999,7 +999,7 @@ func (h *Handler) DisconnectClient(c *gin.Context) {
 	}
 
 	if err := h.service.DisconnectClient(c.Request.Context(), userID, clientID); err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "disconnect_failed", err.Error(), nil)
+		httpx.RespondError(c, http.StatusInternalServerError, "disconnect_failed", "failed to disconnect client", nil)
 		return
 	}
 

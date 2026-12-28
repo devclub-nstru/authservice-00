@@ -310,12 +310,7 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest, deviceID string
 		return nil, err
 	}
 
-	if s.userSync != nil {
-		if err := s.userSync.OnUserCreated(ctx, user.ID, user.Email); err != nil {
-			log.Printf("auth signup: failed to bind pending user assignments for %s: %v", user.ID, err)
-		}
-	}
-
+	// Do not bind pre-registration RBAC assignments until the user verifies email ownership.
 	return &SignupResult{
 		User:      user,
 		DeviceID:  deviceID,
@@ -323,9 +318,13 @@ func (s *Service) Signup(ctx context.Context, req SignupRequest, deviceID string
 	}, nil
 }
 
+// dummyBcryptHash is used to equalize timing when Login is called for a non-existent email.
+var dummyBcryptHash = "$2a$12$C6UzMDM.H6dfI/f/IKcEeO7e1nF1u5f/7S0u7R2u8l8l8l8l8l8l8"
+
 func (s *Service) Login(ctx context.Context, req LoginRequest, deviceID string, ipAddress string, userAgent string) (*LoginResult, error) {
 	user, err := s.usersRepo.FindByEmail(ctx, req.Email)
 	if err != nil {
+		_ = security.ComparePassword(dummyBcryptHash, req.Password)
 		return nil, ErrInvalidCredentials
 	}
 	if !user.PasswordEnabled || user.PasswordHash == nil {
@@ -604,13 +603,19 @@ func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID 
 		return nil, err
 	}
 
+	verifiedUser, userErr := s.usersRepo.FindByID(ctx, consumed.UserID)
+	if userErr == nil && verifiedUser != nil && s.userSync != nil {
+		if err := s.userSync.OnUserCreated(ctx, verifiedUser.ID, verifiedUser.Email); err != nil {
+			log.Printf("auth verify_email: failed to bind pending user assignments for %s: %v", verifiedUser.ID, err)
+		}
+	}
+
 	// Only auto-sign in when this link tab atomically claimed the token on the same browser
 	// that initiated signup (matching HttpOnly kael_device_id cookie).
 	if consumed.ClaimedByCaller && cookieDeviceID != "" {
-		user, err := s.usersRepo.FindByID(ctx, consumed.UserID)
-		if err == nil && user != nil {
-			user.EmailVerified = true
-			if loginResult, err := s.CompleteLogin(ctx, user, cookieDeviceID, ipAddress, userAgent); err == nil {
+		if userErr == nil && verifiedUser != nil {
+			verifiedUser.EmailVerified = true
+			if loginResult, err := s.CompleteLogin(ctx, verifiedUser, cookieDeviceID, ipAddress, userAgent); err == nil {
 				res.Login = loginResult
 			}
 		}

@@ -75,6 +75,11 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 	if err != nil {
 		return nil, "", nil, nil, nil, nil, err
 	}
+	if req.AvatarURL != nil && *req.AvatarURL != "" {
+		if err := validateAvatarURL(*req.AvatarURL); err != nil {
+			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.AvatarURL, err)
+		}
+	}
 	if req.BackChannelLogoutURI != nil && *req.BackChannelLogoutURI != "" {
 		if err := validateLogoutURI(*req.BackChannelLogoutURI, true); err != nil {
 			return nil, "", nil, nil, nil, nil, fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.BackChannelLogoutURI, err)
@@ -199,6 +204,11 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, r
 		}
 	}
 
+	if req.AvatarURL != nil && *req.AvatarURL != "" {
+		if err := validateAvatarURL(*req.AvatarURL); err != nil {
+			return fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.AvatarURL, err)
+		}
+	}
 	if req.BackChannelLogoutURI != nil && *req.BackChannelLogoutURI != "" {
 		if err := validateLogoutURI(*req.BackChannelLogoutURI, true); err != nil {
 			return fmt.Errorf("%w: %s (%v)", ErrInvalidURI, *req.BackChannelLogoutURI, err)
@@ -320,6 +330,10 @@ func isLoopbackHost(host string) bool {
 
 func isPrivateOrRestrictedIP(ip net.IP) bool {
 	return security.IsRestrictedIP(ip)
+}
+
+func validateAvatarURL(rawURI string) error {
+	return validateRedirectURI(rawURI)
 }
 
 func validateRedirectURI(rawURI string) error {

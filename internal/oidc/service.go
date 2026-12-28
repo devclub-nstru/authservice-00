@@ -45,7 +45,30 @@ var (
 	ErrTransactionInvalid  = errors.New("invalid authorization transaction")
 	ErrConsentDenied       = errors.New("user denied authorization request")
 	ErrAccessDenied        = errors.New("user does not have access to this application")
+	ErrInvalidScope        = errors.New("unsupported scope requested")
 )
+
+var allowedOIDCScopes = map[string]struct{}{
+	"openid":  {},
+	"profile": {},
+	"email":   {},
+}
+
+func validateAndNormalizeScopes(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "openid profile email", nil
+	}
+	scopes := parseScopes(raw)
+	if len(scopes) == 0 {
+		return "openid profile email", nil
+	}
+	for _, sc := range scopes {
+		if _, ok := allowedOIDCScopes[sc]; !ok {
+			return "", fmt.Errorf("%w: %s", ErrInvalidScope, sc)
+		}
+	}
+	return strings.Join(scopes, " "), nil
+}
 
 type Service struct {
 	cfg        *config.Config
@@ -167,9 +190,9 @@ func (s *Service) Authorize(ctx context.Context, params AuthorizeParams, userID 
 			return nil, ErrInvalidPKCEMethod
 		}
 
-		scope := params.Scope
-		if scope == "" {
-			scope = "openid profile email"
+		scope, err := validateAndNormalizeScopes(params.Scope)
+		if err != nil {
+			return nil, err
 		}
 
 		var userPtr *uuid.UUID
@@ -859,6 +882,8 @@ func (s *Service) RefreshTokens(ctx context.Context, client *clients.Client, req
 	}
 
 	if token.RevokedAt != nil {
+		// Refresh token reuse detected: revoke all tokens for this user and client.
+		_ = s.repo.RevokeTokensByUserAndClient(ctx, token.UserID, token.ClientPK)
 		return nil, ErrTokenInvalid
 	}
 	if token.RefreshExpiresAt != nil && time.Now().After(*token.RefreshExpiresAt) {
@@ -1212,7 +1237,7 @@ func translateScope(scope string) ConsentScopeItem {
 func verifyPKCE(challenge string, verifier string) bool {
 	h := sha256.Sum256([]byte(verifier))
 	computed := base64.RawURLEncoding.EncodeToString(h[:])
-	return computed == challenge
+	return subtle.ConstantTimeCompare([]byte(computed), []byte(challenge)) == 1
 }
 
 func (s *Service) PerformSingleLogout(ctx context.Context, userID uuid.UUID, sessionID uuid.UUID) error {

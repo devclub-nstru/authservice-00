@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -35,36 +36,16 @@ func GenerateToken(size int) (string, error) {
 }
 
 func GenerateNumericCode(length int) (string, error) {
-	if length <= 0 {
+	if length <= 0 || length > 18 {
 		return "", errors.New("invalid code length")
 	}
-	max := 1
-	for i := 0; i < length; i++ {
-		max *= 10
-	}
-	var n int
-	if err := binaryReadInt(&n); err != nil {
+	maxVal := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(length)), nil)
+	n, err := rand.Int(rand.Reader, maxVal)
+	if err != nil {
 		return "", err
 	}
-	if n < 0 {
-		n = -n
-	}
-	n = n % max
 	format := fmt.Sprintf("%%0%dd", length)
-	return fmt.Sprintf(format, n), nil
-}
-
-func binaryReadInt(target *int) error {
-	buf := make([]byte, 8)
-	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
-		return err
-	}
-	var value uint64
-	for _, b := range buf {
-		value = (value << 8) | uint64(b)
-	}
-	*target = int(value)
-	return nil
+	return fmt.Sprintf(format, n.Int64()), nil
 }
 
 func HashToken(token string) string {

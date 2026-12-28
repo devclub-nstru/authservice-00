@@ -57,7 +57,7 @@ func (h *Handler) EnableTOTP(c *gin.Context) {
 		case errors.Is(err, ErrAlreadyEnabled):
 			httpx.RespondError(c, http.StatusConflict, "totp_already_enabled", "disable existing totp before re-enrolling", nil)
 		default:
-			httpx.RespondError(c, http.StatusInternalServerError, "totp_setup_failed", err.Error(), nil)
+			httpx.RespondError(c, http.StatusInternalServerError, "totp_setup_failed", "failed to start totp setup", nil)
 		}
 		return
 	}
@@ -101,7 +101,7 @@ func (h *Handler) VerifyTOTP(c *gin.Context) {
 		case errors.Is(err, ErrInvalidCode):
 			httpx.RespondError(c, http.StatusBadRequest, "totp_invalid", "invalid code", nil)
 		default:
-			httpx.RespondError(c, http.StatusInternalServerError, "totp_enable_failed", err.Error(), nil)
+			httpx.RespondError(c, http.StatusInternalServerError, "totp_enable_failed", "failed to enable totp", nil)
 		}
 		return
 	}
@@ -140,7 +140,7 @@ func (h *Handler) DisableTOTP(c *gin.Context) {
 			httpx.RespondError(c, http.StatusForbidden, "step_up_required", err.Error(), nil)
 			return
 		}
-		httpx.RespondError(c, http.StatusInternalServerError, "totp_disable_failed", err.Error(), nil)
+		httpx.RespondError(c, http.StatusInternalServerError, "totp_disable_failed", "failed to disable totp", nil)
 		return
 	}
 
@@ -175,7 +175,7 @@ func (h *Handler) EnableEmail(c *gin.Context) {
 			httpx.RespondError(c, http.StatusServiceUnavailable, "service_unavailable", "email mfa setup temporarily unavailable", nil)
 			return
 		}
-		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_setup_failed", err.Error(), nil)
+		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_setup_failed", "failed to start email mfa setup", nil)
 		return
 	}
 
@@ -215,7 +215,7 @@ func (h *Handler) VerifyEmail(c *gin.Context) {
 		case errors.Is(err, ErrTooManyAttempts), errors.Is(err, ErrInvalidCode):
 			httpx.RespondError(c, http.StatusBadRequest, "email_mfa_invalid", err.Error(), nil)
 		default:
-			httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_enable_failed", err.Error(), nil)
+			httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_enable_failed", "failed to enable email mfa", nil)
 		}
 		return
 	}
@@ -254,7 +254,7 @@ func (h *Handler) DisableEmail(c *gin.Context) {
 			httpx.RespondError(c, http.StatusForbidden, "step_up_required", err.Error(), nil)
 			return
 		}
-		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_disable_failed", err.Error(), nil)
+		httpx.RespondError(c, http.StatusInternalServerError, "email_mfa_disable_failed", "failed to disable email mfa", nil)
 		return
 	}
 

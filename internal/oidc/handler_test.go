@@ -61,3 +61,36 @@ func TestClientAuthFailLimitTripsOnlyOnClientAuthFailure(t *testing.T) {
 		t.Fatalf("expected legitimate relying-party IP to remain allowed")
 	}
 }
+
+func TestVerifyOIDCTxCookie(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &Handler{}
+
+	// Missing cookie must fail
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/oidc/authorize?tx=tx-123", nil)
+	if h.verifyOIDCTxCookie(c, "tx-123") {
+		t.Fatal("expected missing oidc tx cookie to fail verification")
+	}
+
+	// Mismatched cookie must fail
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	req2 := httptest.NewRequest(http.MethodGet, "/oidc/authorize?tx=tx-123", nil)
+	req2.AddCookie(&http.Cookie{Name: oidcTxCookieName, Value: "tx-other"})
+	c2.Request = req2
+	if h.verifyOIDCTxCookie(c2, "tx-123") {
+		t.Fatal("expected mismatched oidc tx cookie to fail verification")
+	}
+
+	// Matching cookie must pass
+	w3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(w3)
+	req3 := httptest.NewRequest(http.MethodGet, "/oidc/authorize?tx=tx-123", nil)
+	req3.AddCookie(&http.Cookie{Name: oidcTxCookieName, Value: "tx-123"})
+	c3.Request = req3
+	if !h.verifyOIDCTxCookie(c3, "tx-123") {
+		t.Fatal("expected matching oidc tx cookie to pass verification")
+	}
+}

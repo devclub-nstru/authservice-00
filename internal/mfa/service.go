@@ -159,7 +159,7 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, userID uuid.UUID, code s
 	if err != nil {
 		return err
 	}
-	if !VerifyTOTP(string(secret), code) {
+	if !s.verifyTOTPNoReplay(ctx, userID, string(secret), code) {
 		return ErrInvalidCode
 	}
 	if err := s.repo.Enable(ctx, userID, "totp"); err != nil {
@@ -211,51 +211,115 @@ func (s *Service) StartEmailSetup(ctx context.Context, userID uuid.UUID) error {
 	return nil
 }
 
-func (s *Service) ConfirmEmailSetup(ctx context.Context, userID uuid.UUID, code string, currentSessionID ...uuid.UUID) error {
+var emailSetupVerifyScript = redis.NewScript(`
+local key = KEYS[1]
+local expected_hash = ARGV[1]
+local max_attempts = tonumber(ARGV[2])
+
+local raw = redis.call("GET", key)
+if not raw then
+	return {-1, ""}
+end
+
+local challenge = cjson.decode(raw)
+if not challenge or not challenge.challenge_id or not challenge.code_hash then
+	redis.call("DEL", key)
+	return {-1, ""}
+end
+
+local attempts = tonumber(challenge.attempts) or 0
+if attempts >= max_attempts then
+	redis.call("DEL", key)
+	return {-2, ""}
+end
+
+-- If expected_hash is empty, caller is only fetching challenge_id to compute salted hash.
+if expected_hash == "" then
+	return {0, challenge.challenge_id}
+end
+
+if challenge.code_hash == expected_hash then
+	redis.call("DEL", key)
+	return {1, ""}
+end
+
+attempts = attempts + 1
+if attempts >= max_attempts then
+	redis.call("DEL", key)
+	return {-2, ""}
+end
+challenge.attempts = attempts
+local ttl = redis.call("PTTL", key)
+if ttl and ttl > 0 then
+	redis.call("SET", key, cjson.encode(challenge), "PX", ttl)
+else
+	redis.call("SET", key, cjson.encode(challenge))
+end
+return {-3, ""}
+`)
+
+func (s *Service) verifyAndConsumeEmailOTP(ctx context.Context, userID uuid.UUID, code string) error {
 	if s.redis == nil {
 		return ErrServiceUnavailable
 	}
-
 	key := emailMFASetupKey(userID)
-	raw, err := s.redis.Get(ctx, key).Bytes()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return ErrSetupExpired
-		}
+
+	// Step 1: Peek challenge_id without mutating attempts.
+	peekRes, err := emailSetupVerifyScript.Run(ctx, s.redis, []string{key}, "", maxEmailMFASetupAttempts).Slice()
+	if err != nil || len(peekRes) != 2 {
 		return ErrServiceUnavailable
 	}
-
-	var challenge emailSetupChallenge
-	if err := json.Unmarshal(raw, &challenge); err != nil || challenge.ChallengeID == "" || challenge.CodeHash == "" {
-		_ = s.redis.Del(ctx, key).Err()
+	status, _ := peekRes[0].(int64)
+	switch status {
+	case -1:
 		return ErrSetupExpired
-	}
-
-	if challenge.Attempts >= maxEmailMFASetupAttempts {
-		_ = s.redis.Del(ctx, key).Err()
+	case -2:
 		return ErrTooManyAttempts
 	}
-
-	computed := security.HashToken(code + ":" + userID.String() + ":" + challenge.ChallengeID)
-	if subtle.ConstantTimeCompare([]byte(computed), []byte(challenge.CodeHash)) != 1 {
-		challenge.Attempts++
-		if challenge.Attempts >= maxEmailMFASetupAttempts {
-			_ = s.redis.Del(ctx, key).Err()
-		} else if updated, err := json.Marshal(challenge); err == nil {
-			_ = s.redis.Set(ctx, key, updated, redis.KeepTTL).Err()
-		}
-		return ErrInvalidCode
-	}
-
-	deleted, err := s.redis.Del(ctx, key).Result()
-	if err != nil {
-		return ErrServiceUnavailable
-	}
-	if deleted == 0 {
+	challengeID, _ := peekRes[1].(string)
+	if challengeID == "" {
 		return ErrSetupExpired
 	}
 
-	if _, err = s.repo.UpsertFactor(ctx, userID, "email", nil, true); err != nil {
+	// Step 2: Atomically verify hash and increment/delete in Redis.
+	computed := security.HashToken(code + ":" + userID.String() + ":" + challengeID)
+	verifyRes, err := emailSetupVerifyScript.Run(ctx, s.redis, []string{key}, computed, maxEmailMFASetupAttempts).Slice()
+	if err != nil || len(verifyRes) != 2 {
+		return ErrServiceUnavailable
+	}
+	vStatus, _ := verifyRes[0].(int64)
+	switch vStatus {
+	case 1:
+		return nil
+	case -1:
+		return ErrSetupExpired
+	case -2:
+		return ErrTooManyAttempts
+	default:
+		return ErrInvalidCode
+	}
+}
+
+func (s *Service) verifyTOTPNoReplay(ctx context.Context, userID uuid.UUID, secret string, code string) bool {
+	if !VerifyTOTP(secret, code) {
+		return false
+	}
+	if s.redis != nil {
+		replayKey := fmt.Sprintf("mfa:totp:used:%s:%s", userID.String(), security.HashToken(code))
+		acquired, err := s.redis.SetNX(ctx, replayKey, "1", 90*time.Second).Result()
+		if err != nil || !acquired {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) ConfirmEmailSetup(ctx context.Context, userID uuid.UUID, code string, currentSessionID ...uuid.UUID) error {
+	if err := s.verifyAndConsumeEmailOTP(ctx, userID, code); err != nil {
+		return err
+	}
+
+	if _, err := s.repo.UpsertFactor(ctx, userID, "email", nil, true); err != nil {
 		return err
 	}
 	if s.sessions != nil && len(currentSessionID) > 0 && currentSessionID[0] != uuid.Nil {
@@ -290,7 +354,29 @@ func (s *Service) DisableFactorWithStepUp(ctx context.Context, userID uuid.UUID,
 			return ErrNotConfigured
 		}
 		secret, err := security.Decrypt(s.totpKey, factorRecord.SecretEncrypted)
-		if err != nil || !VerifyTOTP(string(secret), code) {
+		if err != nil || !s.verifyTOTPNoReplay(ctx, userID, string(secret), code) {
+			return ErrStepUpRequired
+		}
+	} else {
+		// Passwordless / OAuth-only user disabling email MFA: require a valid
+		// TOTP code (if enrolled) or a freshly verified email OTP code.
+		if code == "" {
+			return ErrStepUpRequired
+		}
+		stepUpOK := false
+		if s.totpKey != nil {
+			if totpFactor, err := s.repo.GetFactor(ctx, userID, "totp"); err == nil && totpFactor.Enabled && len(totpFactor.SecretEncrypted) > 0 {
+				if secret, err := security.Decrypt(s.totpKey, totpFactor.SecretEncrypted); err == nil && s.verifyTOTPNoReplay(ctx, userID, string(secret), code) {
+					stepUpOK = true
+				}
+			}
+		}
+		if !stepUpOK {
+			if err := s.verifyAndConsumeEmailOTP(ctx, userID, code); err == nil {
+				stepUpOK = true
+			}
+		}
+		if !stepUpOK {
 			return ErrStepUpRequired
 		}
 	}
@@ -432,7 +518,7 @@ func (s *Service) VerifyChallenge(ctx context.Context, challengeToken string, fa
 		if err != nil {
 			return nil, err
 		}
-		if !VerifyTOTP(string(secret), code) {
+		if !s.verifyTOTPNoReplay(ctx, challenge.UserID, string(secret), code) {
 			_, _ = s.repo.IncrementChallengeAttempts(ctx, challenge.ID, maxMFAChallengeAttempts)
 			return nil, ErrInvalidCode
 		}

@@ -220,6 +220,11 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 				user.PasswordHash = nil
 				user.PasswordEnabled = false
 				user.PendingEmail = nil
+				if s.userCreated != nil {
+					if err := s.userCreated.OnUserCreated(ctx, user.ID, user.Email); err != nil {
+						log.Printf("oauth loginOrCreate: failed to bind pending user assignments for %s: %v", user.ID, err)
+					}
+				}
 			}
 		}
 		return user, false, nil
@@ -243,6 +248,11 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 				user.PasswordHash = nil
 				user.PasswordEnabled = false
 				user.PendingEmail = nil
+				if s.userCreated != nil {
+					if err := s.userCreated.OnUserCreated(ctx, user.ID, user.Email); err != nil {
+						log.Printf("oauth loginOrCreate: failed to bind pending user assignments for %s: %v", user.ID, err)
+					}
+				}
 			}
 			return user, false, nil
 		}
@@ -272,7 +282,7 @@ func (s *Service) loginOrCreate(ctx context.Context, userInfo *ProviderUser) (*u
 		return nil, false, err
 	}
 
-	if s.userCreated != nil {
+	if s.userCreated != nil && newUser.EmailVerified {
 		if err := s.userCreated.OnUserCreated(ctx, newUser.ID, newUser.Email); err != nil {
 			log.Printf("oauth loginOrCreate: failed to bind pending user assignments for %s: %v", newUser.ID, err)
 		}

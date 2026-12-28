@@ -43,10 +43,11 @@ func validateCSRFOrigin(req *http.Request, allowedOrigin string) bool {
 	}
 
 	if secFetchSite := strings.ToLower(strings.TrimSpace(req.Header.Get("Sec-Fetch-Site"))); secFetchSite != "" {
-		return secFetchSite == "same-origin" || secFetchSite == "same-site"
+		return secFetchSite == "same-origin"
 	}
 
-	return true
+	// Fail closed when Origin, Referer, and Sec-Fetch-Site are all absent on mutating requests.
+	return false
 }
 
 func normalizeOrigin(raw string) string {

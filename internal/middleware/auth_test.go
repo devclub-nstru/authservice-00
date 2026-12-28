@@ -192,6 +192,8 @@ func TestCSRFOriginCheck(t *testing.T) {
 		{name: "matching Referer allowed", method: http.MethodPost, path: "/mutate", referer: "https://app.example.com/settings", wantStatus: http.StatusOK},
 		{name: "mismatched Referer blocked", method: http.MethodPost, path: "/mutate", referer: "https://evil.com/phish", wantStatus: http.StatusForbidden},
 		{name: "Sec-Fetch-Site cross-site without Origin blocked", method: http.MethodPost, path: "/mutate", secFetchSite: "cross-site", wantStatus: http.StatusForbidden},
+		{name: "Sec-Fetch-Site same-site without Origin blocked", method: http.MethodPost, path: "/mutate", secFetchSite: "same-site", wantStatus: http.StatusForbidden},
+		{name: "missing Origin, Referer, and Sec-Fetch-Site fails closed", method: http.MethodPost, path: "/mutate", wantStatus: http.StatusForbidden},
 		{name: "Sec-Fetch-Site same-origin allowed", method: http.MethodPost, path: "/mutate", secFetchSite: "same-origin", wantStatus: http.StatusOK},
 	}
 

@@ -1,6 +1,8 @@
 package oidc
 
 import (
+	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,6 +18,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+const oidcTxCookieName = "kael_oidc_tx"
 
 type Handler struct {
 	service         *Service
@@ -89,27 +93,34 @@ func (h *Handler) Authorize(c *gin.Context) {
 	// "Use another account" is one click away.
 	var result *AuthorizeResult
 	var err error
-	if txID == "" {
+	if txID != "" {
+		if !h.verifyOIDCTxCookie(c, txID) {
+			h.clearOIDCTxCookie(c)
+			h.redirectFrontendError(c, "invalid_transaction", "authorization transaction does not match this browser")
+			return
+		}
+		result, err = h.service.Authorize(c.Request.Context(), params, userID, sessionID)
+	} else {
 		entries, _ := h.readJarHydrated(c)
 		if len(entries) > 0 || userID != uuid.Nil {
 			result, err = h.service.StartChooserTransaction(c.Request.Context(), params)
 		} else {
 			result, err = h.service.Authorize(c.Request.Context(), params, uuid.Nil, uuid.Nil)
 		}
-	} else {
-		result, err = h.service.Authorize(c.Request.Context(), params, userID, sessionID)
 	}
 	if err != nil {
-		switch err {
-		case ErrMFAPending:
+		switch {
+		case errors.Is(err, ErrMFAPending):
 			mfaURL := fmt.Sprintf("%s/mfa-verify?redirect=%s",
 				h.cfg.FrontendBaseURL,
 				url.QueryEscape(c.Request.URL.String()),
 			)
 			c.Redirect(http.StatusFound, mfaURL)
-		case ErrInvalidClient, ErrInvalidRedirectURI:
+		case errors.Is(err, ErrInvalidScope):
+			h.redirectFrontendError(c, "invalid_scope", err.Error())
+		case errors.Is(err, ErrInvalidClient), errors.Is(err, ErrInvalidRedirectURI):
 			h.redirectFrontendError(c, "invalid_request", err.Error())
-		case ErrTransactionConsumed, ErrTransactionExpired, ErrTransactionInvalid:
+		case errors.Is(err, ErrTransactionConsumed), errors.Is(err, ErrTransactionExpired), errors.Is(err, ErrTransactionInvalid):
 			h.redirectFrontendError(c, "invalid_transaction", err.Error())
 		default:
 			h.redirectFrontendError(c, "authorize_error", err.Error())
@@ -119,6 +130,7 @@ func (h *Handler) Authorize(c *gin.Context) {
 
 	switch result.ActionRequired {
 	case "redirect_client":
+		h.clearOIDCTxCookie(c)
 		redirectURL, err := url.Parse(result.RedirectURI)
 		if err != nil {
 			h.redirectFrontendError(c, "redirect_error", "invalid redirect URI")
@@ -134,9 +146,13 @@ func (h *Handler) Authorize(c *gin.Context) {
 		c.Redirect(http.StatusFound, redirectURL.String())
 
 	case "redirect_login", "redirect_consent", "redirect_choose":
+		if result.TransactionID != "" {
+			h.setOIDCTxCookie(c, result.TransactionID)
+		}
 		c.Redirect(http.StatusFound, result.RedirectURI)
 
 	case "redirect_error":
+		h.clearOIDCTxCookie(c)
 		if result.Error == "access_denied" {
 			var actorPtr *uuid.UUID
 			if userID != uuid.Nil {
@@ -172,6 +188,10 @@ func (h *Handler) GetChooserDetails(c *gin.Context) {
 	txID := c.Query("tx")
 	if txID == "" {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", "transaction id required", nil)
+		return
+	}
+	if !h.verifyOIDCTxCookie(c, txID) {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_transaction", "authorization transaction does not match this browser", nil)
 		return
 	}
 
@@ -218,6 +238,10 @@ func (h *Handler) SubmitChooserSelection(c *gin.Context) {
 	var req ChooserSelectRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+	if !h.verifyOIDCTxCookie(c, req.TransactionID) {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_transaction", "authorization transaction does not match this browser", nil)
 		return
 	}
 
@@ -268,6 +292,9 @@ func (h *Handler) SubmitChooserSelection(c *gin.Context) {
 		return
 	}
 
+	if !strings.HasPrefix(resp.RedirectURL, h.cfg.FrontendBaseURL+"/oidc/consent") {
+		h.clearOIDCTxCookie(c)
+	}
 	httpx.Respond(c, http.StatusOK, resp)
 }
 
@@ -275,6 +302,10 @@ func (h *Handler) GetConsentDetails(c *gin.Context) {
 	txID := c.Query("tx")
 	if txID == "" {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", "transaction id required", nil)
+		return
+	}
+	if !h.verifyOIDCTxCookie(c, txID) {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_transaction", "authorization transaction does not match this browser", nil)
 		return
 	}
 
@@ -310,6 +341,10 @@ func (h *Handler) SubmitConsent(c *gin.Context) {
 		httpx.RespondError(c, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
 		return
 	}
+	if !h.verifyOIDCTxCookie(c, req.TransactionID) {
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_transaction", "authorization transaction does not match this browser", nil)
+		return
+	}
 
 	userID, sessionID, err := h.resolveSessionForTransaction(c, req.TransactionID)
 	if err != nil {
@@ -338,6 +373,7 @@ func (h *Handler) SubmitConsent(c *gin.Context) {
 		Metadata:    map[string]any{"transaction_id": req.TransactionID, "decision": req.Decision},
 	})
 
+	h.clearOIDCTxCookie(c)
 	httpx.Respond(c, http.StatusOK, resp)
 }
 
@@ -529,6 +565,15 @@ func (h *Handler) OIDCLogout(c *gin.Context) {
 	// Never silently log out on GET — always show the /logout confirmation page.
 	logoutURL.RawQuery = q.Encode()
 	c.Redirect(http.StatusFound, logoutURL.String())
+}
+
+// ValidateLogoutRedirect verifies whether a post_logout_redirect_uri is registered for client_id.
+// Used by the frontend /logout page so untrusted query parameters cannot trigger open redirects.
+func (h *Handler) ValidateLogoutRedirect(c *gin.Context) {
+	clientID := strings.TrimSpace(c.Query("client_id"))
+	uri := strings.TrimSpace(c.Query("post_logout_redirect_uri"))
+	valid := clientID != "" && uri != "" && h.service.ValidatePostLogoutRedirectURI(c.Request.Context(), clientID, uri)
+	httpx.Respond(c, http.StatusOK, gin.H{"valid": valid})
 }
 
 // LogoutClient revokes OIDC tokens for a single client while keeping the user's Kael session active.
@@ -779,6 +824,57 @@ func (h *Handler) readJarHydrated(c *gin.Context) ([]sessions.AccountJarEntry, *
 		}
 	}
 	return entries, activeSess
+}
+
+func oidcCookieSameSite(value string) http.SameSite {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "strict":
+		return http.SameSiteStrictMode
+	case "none":
+		return http.SameSiteNoneMode
+	default:
+		return http.SameSiteLaxMode
+	}
+}
+
+func (h *Handler) setOIDCTxCookie(c *gin.Context, txID string) {
+	if txID == "" {
+		return
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oidcTxCookieName,
+		Value:    txID,
+		Path:     "/oidc",
+		Domain:   h.cfg.SessionCookieDomain,
+		MaxAge:   int((15 * time.Minute).Seconds()),
+		HttpOnly: true,
+		Secure:   h.cfg.SessionCookieSecure,
+		SameSite: oidcCookieSameSite(h.cfg.SessionCookieSameSite),
+	})
+}
+
+func (h *Handler) clearOIDCTxCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oidcTxCookieName,
+		Value:    "",
+		Path:     "/oidc",
+		Domain:   h.cfg.SessionCookieDomain,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   h.cfg.SessionCookieSecure,
+		SameSite: oidcCookieSameSite(h.cfg.SessionCookieSameSite),
+	})
+}
+
+func (h *Handler) verifyOIDCTxCookie(c *gin.Context, txID string) bool {
+	if txID == "" {
+		return false
+	}
+	cookieVal, err := c.Cookie(oidcTxCookieName)
+	if err != nil || cookieVal == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(cookieVal), []byte(txID)) == 1
 }
 
 const (

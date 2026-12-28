@@ -38,7 +38,7 @@ func (h *Handler) List(c *gin.Context) {
 
 	sessions, err := h.service.List(c.Request.Context(), userID)
 	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "session_list_failed", err.Error(), nil)
+		httpx.RespondError(c, http.StatusInternalServerError, "session_list_failed", "failed to list sessions", nil)
 		return
 	}
 
@@ -88,7 +88,7 @@ func (h *Handler) Revoke(c *gin.Context) {
 	}
 
 	if err := h.service.Revoke(c.Request.Context(), userID, sessionID); err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "session_revoke_failed", err.Error(), nil)
+		httpx.RespondError(c, http.StatusInternalServerError, "session_revoke_failed", "failed to revoke session", nil)
 		return
 	}
 

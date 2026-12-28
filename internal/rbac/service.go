@@ -98,13 +98,16 @@ func (s *Service) AssignUserGroup(ctx context.Context, clientID uuid.UUID, req A
 		return nil, err
 	}
 
-	// Check if user account already exists in authservice
+	// Only bind/expose user_id if the user is verified AND already a member of this client,
+	// preventing any client owner from probing global Kael user existence or internal UUIDs.
 	var targetUserID *uuid.UUID
 	userExists := false
 	user, err := s.usersRepo.FindByEmail(ctx, req.Email)
-	if err == nil && user != nil {
-		targetUserID = &user.ID
-		userExists = true
+	if err == nil && user != nil && user.EmailVerified {
+		if isMember, mErr := s.repo.IsClientMember(ctx, clientID, user.ID); mErr == nil && isMember {
+			targetUserID = &user.ID
+			userExists = true
+		}
 	}
 
 	upg, err := s.repo.AssignUserGroup(ctx, clientID, req.Email, targetUserID, group.ID)
@@ -155,8 +158,10 @@ func (s *Service) GetUserPermissions(ctx context.Context, clientID uuid.UUID, em
 
 	var targetUserID *uuid.UUID
 	user, err := s.usersRepo.FindByEmail(ctx, email)
-	if err == nil && user != nil {
-		targetUserID = &user.ID
+	if err == nil && user != nil && user.EmailVerified {
+		if isMember, mErr := s.repo.IsClientMember(ctx, clientID, user.ID); mErr == nil && isMember {
+			targetUserID = &user.ID
+		}
 	}
 
 	return s.repo.GetUserPermissions(ctx, clientID, email, targetUserID)
