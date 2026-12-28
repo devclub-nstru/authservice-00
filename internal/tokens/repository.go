@@ -91,6 +91,17 @@ func (r *Repository) RevokePendingEmailChangeTokensTx(ctx context.Context, tx pg
 	return err
 }
 
+func (r *Repository) RevokePendingSignupVerificationTokensTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
+	query := `
+		UPDATE email_verification_tokens
+		SET used_at = COALESCE(used_at, $2),
+		    claimed_at = COALESCE(claimed_at, $2),
+		    poll_token_hash = NULL
+		WHERE user_id = $1 AND target_email IS NULL AND used_at IS NULL`
+	_, err := tx.Exec(ctx, query, userID, time.Now())
+	return err
+}
+
 func (r *Repository) CreateEmailChangeVerificationTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, targetEmail string, tokenHash string, expiresAt time.Time) error {
 	query := `
 		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, target_email)
@@ -310,6 +321,22 @@ func (r *Repository) CreatePasswordResetTx(ctx context.Context, tx pgx.Tx, userI
 		INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
 		VALUES ($1, $2, $3)`
 	_, err := tx.Exec(ctx, query, userID, tokenHash, expiresAt)
+	return err
+}
+
+func (r *Repository) RevokePendingPasswordResetTokens(ctx context.Context, userID uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE password_reset_tokens
+		SET used_at = $2
+		WHERE user_id = $1 AND used_at IS NULL`, userID, time.Now())
+	return err
+}
+
+func (r *Repository) RevokePendingPasswordResetTokensTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE password_reset_tokens
+		SET used_at = $2
+		WHERE user_id = $1 AND used_at IS NULL`, userID, time.Now())
 	return err
 }
 

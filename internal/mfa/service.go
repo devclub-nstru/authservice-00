@@ -473,7 +473,16 @@ func (s *Service) StartChallenge(ctx context.Context, userID uuid.UUID, userEmai
 
 func (s *Service) VerifyChallenge(ctx context.Context, challengeToken string, factor string, code string, cookieDeviceID string) (*ChallengeVerifyResult, error) {
 	challengeHash := security.HashToken(challengeToken)
-	challenge, err := s.repo.FindChallengeByTokenHash(ctx, challengeHash)
+
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	challenge, err := s.repo.FindChallengeByTokenHashForUpdateTx(ctx, tx, challengeHash)
 	if err != nil {
 		return nil, ErrNotConfigured
 	}
@@ -503,7 +512,8 @@ func (s *Service) VerifyChallenge(ctx context.Context, challengeToken string, fa
 		}
 		computed := security.HashToken(code + ":" + challengeToken)
 		if subtle.ConstantTimeCompare([]byte(computed), []byte(*challenge.EmailCodeHash)) != 1 {
-			_, _ = s.repo.IncrementChallengeAttempts(ctx, challenge.ID, maxMFAChallengeAttempts)
+			_, _ = s.repo.IncrementChallengeAttemptsTx(ctx, tx, challenge.ID, maxMFAChallengeAttempts)
+			_ = tx.Commit(ctx)
 			return nil, ErrInvalidCode
 		}
 	case "totp":
@@ -519,7 +529,8 @@ func (s *Service) VerifyChallenge(ctx context.Context, challengeToken string, fa
 			return nil, err
 		}
 		if !s.verifyTOTPNoReplay(ctx, challenge.UserID, string(secret), code) {
-			_, _ = s.repo.IncrementChallengeAttempts(ctx, challenge.ID, maxMFAChallengeAttempts)
+			_, _ = s.repo.IncrementChallengeAttemptsTx(ctx, tx, challenge.ID, maxMFAChallengeAttempts)
+			_ = tx.Commit(ctx)
 			return nil, ErrInvalidCode
 		}
 	default:
@@ -534,12 +545,16 @@ func (s *Service) VerifyChallenge(ctx context.Context, challengeToken string, fa
 		consumedAt = &now
 	}
 
-	consumed, err := s.repo.ConsumeChallenge(ctx, challenge.ID, updated, consumedAt, maxMFAChallengeAttempts)
+	consumed, err := s.repo.ConsumeChallengeTx(ctx, tx, challenge.ID, updated, consumedAt, maxMFAChallengeAttempts)
 	if err != nil {
 		return nil, err
 	}
 	if !consumed {
 		return nil, ErrNotConfigured
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 
 	var deviceID, ipAddress, userAgent string

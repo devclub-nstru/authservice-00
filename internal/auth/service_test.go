@@ -343,6 +343,15 @@ func (f *fakeTokenStore) ConsumePasswordReset(_ context.Context, tokenHash strin
 	return uid, nil
 }
 
+func (f *fakeTokenStore) RevokePendingPasswordResetTokens(_ context.Context, userID uuid.UUID) error {
+	for h, uid := range f.resetTokens {
+		if uid == userID {
+			delete(f.resetTokens, h)
+		}
+	}
+	return nil
+}
+
 type fakeUserSync struct {
 	createdUserID      uuid.UUID
 	createdEmail       string

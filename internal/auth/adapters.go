@@ -88,6 +88,10 @@ func (s *PostgresAuthTxStore) CreatePasswordResetWithEmail(ctx context.Context, 
 		_ = tx.Rollback(ctx)
 	}()
 
+	if err := s.tokensRepo.RevokePendingPasswordResetTokensTx(ctx, tx, userID); err != nil {
+		return err
+	}
+
 	if err := s.tokensRepo.CreatePasswordResetTx(ctx, tx, userID, tokenHash, expiresAt); err != nil {
 		return err
 	}
@@ -145,6 +149,10 @@ func (s *PostgresAuthTxStore) CreateEmailVerificationWithEmail(ctx context.Conte
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
+
+	if err := s.tokensRepo.RevokePendingSignupVerificationTokensTx(ctx, tx, verifyParams.UserID); err != nil {
+		return err
+	}
 
 	if err := s.tokensRepo.CreateEmailVerificationTx(ctx, tx, verifyParams); err != nil {
 		return err

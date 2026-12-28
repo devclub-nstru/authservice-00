@@ -825,7 +825,13 @@ func (s *Service) ExchangeCode(ctx context.Context, client *clients.Client, req 
 		return nil, ErrCodeInvalid
 	}
 
-	if authCode.ConsumedAt != nil || time.Now().After(authCode.ExpiresAt) {
+	if authCode.ConsumedAt != nil {
+		// RFC 6749 §4.1.2 / §10.5: authorization code replay detected — revoke issued tokens and notify RP.
+		_ = s.repo.RevokeTokensByUserAndClient(ctx, authCode.UserID, authCode.ClientPK)
+		s.NotifyBackChannelLogoutForUserClient(ctx, authCode.UserID, authCode.ClientPK)
+		return nil, ErrCodeExpired
+	}
+	if time.Now().After(authCode.ExpiresAt) {
 		return nil, ErrCodeExpired
 	}
 
@@ -988,7 +994,11 @@ func (s *Service) LogoutClientForUser(ctx context.Context, userID uuid.UUID, cli
 	if err != nil {
 		return ErrInvalidClient
 	}
-	return s.repo.RevokeTokensByUserAndClient(ctx, userID, client.ID)
+	if err := s.repo.RevokeTokensByUserAndClient(ctx, userID, client.ID); err != nil {
+		return err
+	}
+	s.NotifyBackChannelLogoutForUserClient(ctx, userID, client.ID)
+	return nil
 }
 
 func (s *Service) JWKS() *JWKSDocument {

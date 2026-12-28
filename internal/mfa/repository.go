@@ -117,12 +117,26 @@ func (r *Repository) CreateChallenge(ctx context.Context, challenge Challenge) (
 	return scanChallenge(row)
 }
 
+func (r *Repository) BeginTx(ctx context.Context) (pgx.Tx, error) {
+	return r.db.Begin(ctx)
+}
+
 func (r *Repository) FindChallengeByTokenHash(ctx context.Context, tokenHash string) (*Challenge, error) {
 	query := `
 		SELECT id, user_id, challenge_token_hash, required_factors, verified_factors, email_code_hash, expires_at, consumed_at, attempts, device_id, ip_address, user_agent, created_at
 		FROM mfa_challenges WHERE challenge_token_hash = $1`
 
 	row := r.db.QueryRow(ctx, query, tokenHash)
+	return scanChallenge(row)
+}
+
+func (r *Repository) FindChallengeByTokenHashForUpdateTx(ctx context.Context, tx pgx.Tx, tokenHash string) (*Challenge, error) {
+	query := `
+		SELECT id, user_id, challenge_token_hash, required_factors, verified_factors, email_code_hash, expires_at, consumed_at, attempts, device_id, ip_address, user_agent, created_at
+		FROM mfa_challenges WHERE challenge_token_hash = $1
+		FOR UPDATE`
+
+	row := tx.QueryRow(ctx, query, tokenHash)
 	return scanChallenge(row)
 }
 
@@ -144,6 +158,40 @@ func (r *Repository) ConsumeChallenge(ctx context.Context, challengeID uuid.UUID
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+func (r *Repository) ConsumeChallengeTx(ctx context.Context, tx pgx.Tx, challengeID uuid.UUID, verified []string, consumedAt *time.Time, maxAttempts int) (bool, error) {
+	verifiedJSON, err := json.Marshal(verified)
+	if err != nil {
+		return false, err
+	}
+
+	query := `
+		UPDATE mfa_challenges
+		SET verified_factors = $2, consumed_at = $3
+		WHERE id = $1
+		  AND consumed_at IS NULL
+		  AND expires_at > NOW()
+		  AND attempts < $4`
+	tag, err := tx.Exec(ctx, query, challengeID, verifiedJSON, consumedAt, maxAttempts)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (r *Repository) IncrementChallengeAttemptsTx(ctx context.Context, tx pgx.Tx, challengeID uuid.UUID, maxAttempts int) (int, error) {
+	query := `
+		UPDATE mfa_challenges
+		SET attempts = attempts + 1,
+		    consumed_at = CASE WHEN attempts + 1 >= $2 THEN NOW() ELSE consumed_at END
+		WHERE id = $1 AND consumed_at IS NULL
+		RETURNING attempts`
+	var attempts int
+	if err := tx.QueryRow(ctx, query, challengeID, maxAttempts).Scan(&attempts); err != nil {
+		return 0, err
+	}
+	return attempts, nil
 }
 
 func (r *Repository) IncrementChallengeAttempts(ctx context.Context, challengeID uuid.UUID, maxAttempts int) (int, error) {

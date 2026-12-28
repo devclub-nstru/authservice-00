@@ -413,21 +413,27 @@ func (h *Handler) Token(c *gin.Context) {
 			req.ClientSecret = secret
 		}
 	}
-	if h.checkClientAuthFailLimit(c) {
+	decision, aborted := h.reserveClientAuthAttempt(c)
+	if aborted {
 		return
 	}
 	if req.ClientID == "" {
-		h.recordClientAuthFailure(c)
+		if !decision.ServiceUnavailable {
+			middleware.WriteRateLimitHeaders(c, decision)
+		}
 		respondOAuth2Error(c, http.StatusUnauthorized, "invalid_client", "client_id is required")
 		return
 	}
 
 	client, err := h.service.AuthenticateClient(c.Request.Context(), req.ClientID, req.ClientSecret)
 	if err != nil {
-		h.recordClientAuthFailure(c)
+		if !decision.ServiceUnavailable {
+			middleware.WriteRateLimitHeaders(c, decision)
+		}
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
+	h.refundClientAuthAttempt(c)
 	if middleware.AbortIfDeniedOAuth2(c, h.rl.Allow(c.Request.Context(), "rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute), "client rate limit exceeded") {
 		return
 	}
@@ -686,16 +692,20 @@ func (h *Handler) Introspect(c *gin.Context) {
 		return
 	}
 
-	if h.checkClientAuthFailLimit(c) {
+	decision, aborted := h.reserveClientAuthAttempt(c)
+	if aborted {
 		return
 	}
 	clientID, clientSecret := extractClientCredentials(c, req.ClientID, req.ClientSecret)
 	client, err := h.service.AuthenticateClient(c.Request.Context(), clientID, clientSecret)
 	if err != nil {
-		h.recordClientAuthFailure(c)
+		if !decision.ServiceUnavailable {
+			middleware.WriteRateLimitHeaders(c, decision)
+		}
 		h.handleOAuth2SpecError(c, err)
 		return
 	}
+	h.refundClientAuthAttempt(c)
 	if middleware.AbortIfDeniedOAuth2(c, h.rl.Allow(c.Request.Context(), "rl:oidc_client:authed", "client:"+client.ClientID, h.cfg.OIDCClientRateLimitPerMinute, time.Minute), "client rate limit exceeded") {
 		return
 	}
@@ -882,21 +892,18 @@ const (
 	oidcClientFailWindow     = time.Minute
 )
 
-func (h *Handler) checkClientAuthFailLimit(c *gin.Context) bool {
-	key := "ip:" + middleware.NormalizeIP(c.ClientIP())
-	return middleware.AbortIfDeniedOAuth2(
-		c,
-		h.rl.Peek(c.Request.Context(), oidcClientFailBucketName, key, oidcClientFailLimit, oidcClientFailWindow),
-		"too many failed client authentication attempts, please try again later",
-	)
-}
-
-func (h *Handler) recordClientAuthFailure(c *gin.Context) {
+func (h *Handler) reserveClientAuthAttempt(c *gin.Context) (middleware.RateLimitDecision, bool) {
 	key := "ip:" + middleware.NormalizeIP(c.ClientIP())
 	decision := h.rl.Allow(c.Request.Context(), oidcClientFailBucketName, key, oidcClientFailLimit, oidcClientFailWindow)
-	if !decision.ServiceUnavailable {
-		middleware.WriteRateLimitHeaders(c, decision)
+	if middleware.AbortIfDeniedOAuth2(c, decision, "too many failed client authentication attempts, please try again later") {
+		return decision, true
 	}
+	return decision, false
+}
+
+func (h *Handler) refundClientAuthAttempt(c *gin.Context) {
+	key := "ip:" + middleware.NormalizeIP(c.ClientIP())
+	h.rl.Refund(c.Request.Context(), oidcClientFailBucketName, key, oidcClientFailLimit, oidcClientFailWindow)
 }
 
 func extractClientCredentials(c *gin.Context, bodyClientID string, bodyClientSecret string) (string, string) {

@@ -72,6 +72,7 @@ type TokenStore interface {
 	PollAndClaimEmailVerification(ctx context.Context, pollTokenHash string, cookieDeviceID string, claimWindow time.Duration) (*tokens.EmailVerificationPollResult, error)
 	ValidatePollToken(ctx context.Context, pollTokenHash string, userID uuid.UUID, cookieDeviceID string, claimWindow time.Duration) (bool, error)
 	ConsumePasswordReset(ctx context.Context, tokenHash string) (uuid.UUID, error)
+	RevokePendingPasswordResetTokens(ctx context.Context, userID uuid.UUID) error
 }
 
 type TxChecker interface {
@@ -520,6 +521,7 @@ func (s *Service) ResetPassword(ctx context.Context, token string, newPassword s
 		return err
 	}
 
+	_ = s.tokensRepo.RevokePendingPasswordResetTokens(ctx, userID)
 	_ = s.sessions.RevokeAll(ctx, userID)
 	return nil
 }
@@ -547,6 +549,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, currentS
 		return err
 	}
 
+	_ = s.tokensRepo.RevokePendingPasswordResetTokens(ctx, userID)
 	if currentSessionID != uuid.Nil {
 		_ = s.sessions.RevokeAllExcept(ctx, userID, currentSessionID)
 	} else {

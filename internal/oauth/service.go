@@ -81,11 +81,13 @@ func (s *Service) StartAuth(ctx context.Context, provider string, mode string, u
 		return "", "", errors.New("redis not configured")
 	}
 
+	codeVerifier := oauth2.GenerateVerifier()
 	payload := map[string]string{
-		"provider":   provider,
-		"mode":       mode,
-		"ip_address": ipAddress,
-		"user_agent": userAgent,
+		"provider":      provider,
+		"mode":          mode,
+		"ip_address":    ipAddress,
+		"user_agent":    userAgent,
+		"code_verifier": codeVerifier,
 	}
 	if deviceID != "" {
 		payload["device_id"] = deviceID
@@ -115,7 +117,7 @@ func (s *Service) StartAuth(ctx context.Context, provider string, mode string, u
 		return "", "", err
 	}
 
-	url := config.AuthCodeURL(state, oauth2.AccessTypeOffline)
+	url := config.AuthCodeURL(state, oauth2.AccessTypeOnline, oauth2.S256ChallengeOption(codeVerifier))
 	return url, state, nil
 }
 
@@ -145,7 +147,11 @@ func (s *Service) HandleCallback(ctx context.Context, provider string, code stri
 		return nil, err
 	}
 
-	token, err := config.Exchange(ctx, code)
+	var exchangeOpts []oauth2.AuthCodeOption
+	if verifier := statePayload["code_verifier"]; verifier != "" {
+		exchangeOpts = append(exchangeOpts, oauth2.VerifierOption(verifier))
+	}
+	token, err := config.Exchange(ctx, code, exchangeOpts...)
 	if err != nil {
 		return nil, err
 	}
