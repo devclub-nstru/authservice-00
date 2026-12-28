@@ -167,8 +167,7 @@ func VerifyTokenWithKeyRing(kr *KeyRing, tokenStr string, expectedTyp string) (*
 		if secret, ok := kr.byKID[hdr.Kid]; ok {
 			verified = verifyHS256(secret, signingInput, sigBytes)
 		}
-	}
-	if !verified {
+	} else {
 		for _, k := range kr.Keys {
 			if verifyHS256(k.Secret, signingInput, sigBytes) {
 				verified = true

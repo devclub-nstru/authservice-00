@@ -1,6 +1,7 @@
 package rbac
 
 import (
+	"errors"
 	"net/http"
 
 	"kael/internal/ctxkeys"
@@ -8,7 +9,26 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+func respondRBACError(c *gin.Context, code string, fallbackMsg string, err error) {
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, ErrPermissionNotFound):
+		httpx.RespondError(c, http.StatusNotFound, "permission_not_found", err.Error(), nil)
+	case errors.Is(err, ErrGroupNotFound):
+		httpx.RespondError(c, http.StatusNotFound, "group_not_found", err.Error(), nil)
+	case errors.Is(err, ErrAssignmentNotFound):
+		httpx.RespondError(c, http.StatusNotFound, "assignment_not_found", err.Error(), nil)
+	case errors.Is(err, ErrAlreadyExists), (errors.As(err, &pgErr) && pgErr.Code == "23505"):
+		httpx.RespondError(c, http.StatusConflict, "already_exists", "resource already exists", nil)
+	case errors.Is(err, ErrInvalidRequest):
+		httpx.RespondError(c, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+	default:
+		httpx.RespondError(c, http.StatusInternalServerError, code, fallbackMsg, nil)
+	}
+}
 
 type Handler struct {
 	service *Service
@@ -64,7 +84,7 @@ func (h *Handler) CreatePermission(c *gin.Context) {
 	}
 	perm, err := h.service.CreatePermission(c.Request.Context(), clientID, req)
 	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "create_permission_failed", err.Error(), nil)
+		respondRBACError(c, "create_permission_failed", "failed to create permission", err)
 		return
 	}
 	httpx.Respond(c, http.StatusCreated, perm)
@@ -93,11 +113,7 @@ func (h *Handler) GetPermission(c *gin.Context) {
 	}
 	perm, err := h.service.GetPermission(c.Request.Context(), clientID, permID)
 	if err != nil {
-		if err == ErrPermissionNotFound {
-			httpx.RespondError(c, http.StatusNotFound, "permission_not_found", err.Error(), nil)
-			return
-		}
-		httpx.RespondError(c, http.StatusInternalServerError, "get_permission_failed", err.Error(), nil)
+		respondRBACError(c, "get_permission_failed", "failed to fetch permission", err)
 		return
 	}
 	httpx.Respond(c, http.StatusOK, perm)
@@ -118,7 +134,7 @@ func (h *Handler) ListPermissions(c *gin.Context) {
 	}
 	perms, err := h.service.ListPermissions(c.Request.Context(), clientID)
 	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "list_permissions_failed", err.Error(), nil)
+		respondRBACError(c, "list_permissions_failed", "failed to list permissions", err)
 		return
 	}
 	if perms == nil {
@@ -156,7 +172,7 @@ func (h *Handler) UpdatePermission(c *gin.Context) {
 	}
 	perm, err := h.service.UpdatePermission(c.Request.Context(), clientID, permID, req)
 	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "update_permission_failed", err.Error(), nil)
+		respondRBACError(c, "update_permission_failed", "failed to update permission", err)
 		return
 	}
 	httpx.Respond(c, http.StatusOK, perm)
@@ -182,7 +198,7 @@ func (h *Handler) DeletePermission(c *gin.Context) {
 		return
 	}
 	if err := h.service.DeletePermission(c.Request.Context(), clientID, permID); err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "delete_permission_failed", err.Error(), nil)
+		respondRBACError(c, "delete_permission_failed", "failed to delete permission", err)
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -213,7 +229,7 @@ func (h *Handler) CreateGroup(c *gin.Context) {
 	}
 	group, err := h.service.CreateGroup(c.Request.Context(), clientID, req)
 	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "create_group_failed", err.Error(), nil)
+		respondRBACError(c, "create_group_failed", "failed to create group", err)
 		return
 	}
 	httpx.Respond(c, http.StatusCreated, group)
@@ -242,11 +258,7 @@ func (h *Handler) GetGroup(c *gin.Context) {
 	}
 	group, err := h.service.GetGroup(c.Request.Context(), clientID, groupID)
 	if err != nil {
-		if err == ErrGroupNotFound {
-			httpx.RespondError(c, http.StatusNotFound, "group_not_found", err.Error(), nil)
-			return
-		}
-		httpx.RespondError(c, http.StatusInternalServerError, "get_group_failed", err.Error(), nil)
+		respondRBACError(c, "get_group_failed", "failed to fetch group", err)
 		return
 	}
 	httpx.Respond(c, http.StatusOK, group)
@@ -267,7 +279,7 @@ func (h *Handler) ListGroups(c *gin.Context) {
 	}
 	groups, err := h.service.ListGroups(c.Request.Context(), clientID)
 	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "list_groups_failed", err.Error(), nil)
+		respondRBACError(c, "list_groups_failed", "failed to list groups", err)
 		return
 	}
 	if groups == nil {
@@ -305,7 +317,7 @@ func (h *Handler) UpdateGroup(c *gin.Context) {
 	}
 	group, err := h.service.UpdateGroup(c.Request.Context(), clientID, groupID, req)
 	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "update_group_failed", err.Error(), nil)
+		respondRBACError(c, "update_group_failed", "failed to update group", err)
 		return
 	}
 	httpx.Respond(c, http.StatusOK, group)
@@ -331,7 +343,7 @@ func (h *Handler) DeleteGroup(c *gin.Context) {
 		return
 	}
 	if err := h.service.DeleteGroup(c.Request.Context(), clientID, groupID); err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "delete_group_failed", err.Error(), nil)
+		respondRBACError(c, "delete_group_failed", "failed to delete group", err)
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -362,7 +374,7 @@ func (h *Handler) AssignUserGroup(c *gin.Context) {
 	}
 	resp, err := h.service.AssignUserGroup(c.Request.Context(), clientID, req)
 	if err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "assign_user_group_failed", err.Error(), nil)
+		respondRBACError(c, "assign_user_group_failed", "failed to assign group", err)
 		return
 	}
 	httpx.Respond(c, http.StatusOK, resp)
@@ -390,7 +402,7 @@ func (h *Handler) UnassignUserGroup(c *gin.Context) {
 		return
 	}
 	if err := h.service.UnassignUserGroup(c.Request.Context(), clientID, req); err != nil {
-		httpx.RespondError(c, http.StatusBadRequest, "unassign_user_group_failed", err.Error(), nil)
+		respondRBACError(c, "unassign_user_group_failed", "failed to unassign group", err)
 		return
 	}
 	httpx.Respond(c, http.StatusOK, gin.H{"status": "unassigned", "email": req.Email})
@@ -419,7 +431,7 @@ func (h *Handler) GetUserPermissions(c *gin.Context) {
 	}
 	result, err := h.service.GetUserPermissions(c.Request.Context(), clientID, email)
 	if err != nil {
-		httpx.RespondError(c, http.StatusInternalServerError, "get_user_permissions_failed", err.Error(), nil)
+		respondRBACError(c, "get_user_permissions_failed", "failed to fetch user permissions", err)
 		return
 	}
 	httpx.Respond(c, http.StatusOK, result)

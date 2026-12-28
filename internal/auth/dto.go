@@ -56,7 +56,8 @@ type EmailVerificationStatusRequest struct {
 }
 
 type EmailUpdateRequest struct {
-	Email string `json:"email" binding:"required,email"`
+	Email           string `json:"email" binding:"required,email,max=254"`
+	CurrentPassword string `json:"current_password" binding:"omitempty,max=72"`
 }
 
 type MFAVerifyRequest struct {

@@ -117,8 +117,7 @@ func ParseAccountsJar(kr *KeyRing, token string, cookieDeviceID string) ([]Accou
 			mac.Write([]byte(signingInput))
 			verified = hmac.Equal(mac.Sum(nil), sigBytes)
 		}
-	}
-	if !verified {
+	} else {
 		for _, k := range kr.Keys {
 			mac := hmac.New(sha256.New, k.Secret)
 			mac.Write([]byte(signingInput))

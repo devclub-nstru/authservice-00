@@ -595,6 +595,10 @@ func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID 
 				log.Printf("auth verify_email: failed to sync RBAC email for %s: %v", consumed.UserID, err)
 			}
 		}
+		// Revoke active sessions upon email change confirmation so any hijacked session is terminated.
+		if s.sessions != nil {
+			_ = s.sessions.RevokeAll(ctx, consumed.UserID)
+		}
 		return &VerifyEmailResult{Verified: true, EmailChange: true}, nil
 	}
 
@@ -690,11 +694,20 @@ func (s *Service) ResendVerification(ctx context.Context, emailAddr string, devi
 	return s.sendVerificationEmail(ctx, user, deviceID, txID, keepActive, bindDevice)
 }
 
-func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr string) error {
+func (s *Service) UpdateEmail(ctx context.Context, userID uuid.UUID, emailAddr string, currentPassword ...string) error {
 	emailAddr = strings.TrimSpace(emailAddr)
 	user, err := s.usersRepo.FindByID(ctx, userID)
 	if err != nil {
 		return err
+	}
+	if user.PasswordEnabled && user.PasswordHash != nil {
+		pw := ""
+		if len(currentPassword) > 0 {
+			pw = currentPassword[0]
+		}
+		if pw == "" || security.ComparePassword(*user.PasswordHash, pw) != nil {
+			return ErrInvalidCredentials
+		}
 	}
 	if strings.EqualFold(user.Email, emailAddr) {
 		return nil

@@ -375,7 +375,8 @@ func (h *Handler) renderCallback(c *gin.Context, redirect bool, errCode string, 
 				query.Set("mfa_required", "true")
 			}
 			if v, ok := data["mfa_token"].(string); ok && v != "" {
-				query.Set("mfa_token", v)
+				// Deliver mfa_token via URL fragment so it is never sent to servers or logged in proxy access logs.
+				callbackURL.Fragment = "mfa_token=" + url.QueryEscape(v)
 			}
 			if methods, ok := data["mfa_methods"].([]string); ok && len(methods) > 0 {
 				query.Set("mfa_methods", strings.Join(methods, ","))

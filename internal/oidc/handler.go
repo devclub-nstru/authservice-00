@@ -3,7 +3,6 @@ package oidc
 import (
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -80,11 +79,11 @@ func (h *Handler) Authorize(c *gin.Context) {
 
 	userID, sessionID, sessionErr := h.resolveSession(c)
 	if sessionErr == ErrMFAPending {
-		mfaURL := fmt.Sprintf("%s/mfa-verify?redirect=%s",
-			h.cfg.FrontendBaseURL,
-			url.QueryEscape(c.Request.URL.String()),
-		)
-		c.Redirect(http.StatusFound, mfaURL)
+		loginURL := h.cfg.FrontendBaseURL + "/login"
+		if txID != "" {
+			loginURL += "?tx=" + url.QueryEscape(txID)
+		}
+		c.Redirect(http.StatusFound, loginURL)
 		return
 	}
 
@@ -111,11 +110,11 @@ func (h *Handler) Authorize(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrMFAPending):
-			mfaURL := fmt.Sprintf("%s/mfa-verify?redirect=%s",
-				h.cfg.FrontendBaseURL,
-				url.QueryEscape(c.Request.URL.String()),
-			)
-			c.Redirect(http.StatusFound, mfaURL)
+			loginURL := h.cfg.FrontendBaseURL + "/login"
+			if txID != "" {
+				loginURL += "?tx=" + url.QueryEscape(txID)
+			}
+			c.Redirect(http.StatusFound, loginURL)
 		case errors.Is(err, ErrInvalidScope):
 			h.redirectFrontendError(c, "invalid_scope", err.Error())
 		case errors.Is(err, ErrInvalidClient), errors.Is(err, ErrInvalidRedirectURI):

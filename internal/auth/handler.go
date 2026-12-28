@@ -943,7 +943,7 @@ func (h *Handler) EmailUpdate(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.UpdateEmail(c.Request.Context(), userID, req.Email); err != nil {
+	if err := h.service.UpdateEmail(c.Request.Context(), userID, req.Email, req.CurrentPassword); err != nil {
 		h.handleError(c, err)
 		return
 	}
