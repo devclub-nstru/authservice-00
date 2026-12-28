@@ -1261,6 +1261,19 @@ func (s *Service) PerformSingleLogout(ctx context.Context, userID uuid.UUID, ses
 	return s.repo.RevokeTokensBySession(ctx, sessionID)
 }
 
+// NotifyBackChannelLogoutForUserClient enqueues a subject-level OIDC backchannel
+// logout token (sub without sid) for a specific client when a user disconnects
+// the app or is removed from the client by its owner.
+func (s *Service) NotifyBackChannelLogoutForUserClient(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) {
+	client, err := s.clientRepo.FindByID(ctx, clientPK)
+	if err != nil {
+		return
+	}
+	if client.BackChannelLogoutURI != nil && *client.BackChannelLogoutURI != "" {
+		s.enqueueBackChannelLogout(ctx, client.ClientID, *client.BackChannelLogoutURI, userID, uuid.Nil)
+	}
+}
+
 func (s *Service) enqueueBackChannelLogout(ctx context.Context, clientID string, backChannelURI string, userID uuid.UUID, sessionID uuid.UUID) {
 	if s.asynq == nil {
 		log.Printf("oidc backchannel logout skipped for client %s: asynq client not configured", clientID)
@@ -1272,13 +1285,18 @@ func (s *Service) enqueueBackChannelLogout(ctx context.Context, clientID string,
 		issuer = s.cfg.APIBaseURL
 	}
 
+	sidStr := ""
+	if sessionID != uuid.Nil {
+		sidStr = sessionID.String()
+	}
+
 	claims := LogoutTokenClaims{
 		Iss: issuer,
 		Sub: userID.String(),
 		Aud: clientID,
 		Iat: time.Now().Unix(),
 		Jti: uuid.New().String(),
-		Sid: sessionID.String(),
+		Sid: sidStr,
 		Events: map[string]interface{}{
 			"http://schemas.openid.net/event/backchannel-logout": map[string]interface{}{},
 		},

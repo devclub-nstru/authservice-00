@@ -51,6 +51,28 @@ func (r *Repository) RevokeActiveByUserDevice(ctx context.Context, userID uuid.U
 	return err
 }
 
+func (r *Repository) RevokeActiveByUserDeviceTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, deviceID string, now time.Time) ([]uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `
+		UPDATE sessions
+		SET revoked_at = $3, is_active = false
+		WHERE user_id = $1 AND device_id = $2 AND is_active = true
+		RETURNING id`, userID, deviceID, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (r *Repository) FindByTokenHash(ctx context.Context, tokenHash string) (*Session, error) {
 	query := `
 		SELECT s.id, s.user_id, s.device_id, s.session_token_hash, s.ip_address, s.user_agent, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, s.is_active, s.mfa_pending, u.email_verified

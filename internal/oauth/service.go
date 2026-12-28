@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"kael/internal/config"
@@ -312,7 +313,7 @@ func (s *Service) linkAccount(ctx context.Context, userID uuid.UUID, userInfo *P
 		return nil, false, err
 	}
 
-	if userInfo.EmailVerified && !user.EmailVerified {
+	if userInfo.EmailVerified && !user.EmailVerified && strings.EqualFold(userInfo.Email, user.Email) {
 		_ = s.usersRepo.VerifyEmail(ctx, user.ID)
 	}
 

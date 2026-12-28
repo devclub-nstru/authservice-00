@@ -217,3 +217,36 @@ func TestCSRFOriginCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestIsClientCORSEndpointAllowlist(t *testing.T) {
+	allowed := []string{
+		"/.well-known/openid-configuration",
+		"/.well-known/jwks.json",
+		"/oidc/token",
+		"/oidc/userinfo",
+		"/oidc/introspect",
+	}
+	for _, p := range allowed {
+		if !isClientCORSEndpoint(p) {
+			t.Errorf("expected %q to be allowed for client CORS", p)
+		}
+	}
+
+	blocked := []string{
+		"/oidc/authorize",
+		"/oidc/choose",
+		"/oidc/choose/details",
+		"/oidc/consent",
+		"/oidc/consent/details",
+		"/oidc/logout",
+		"/oidc/logout/client",
+		"/oidc/logout/validate",
+		"/auth/me",
+		"/clients",
+	}
+	for _, p := range blocked {
+		if isClientCORSEndpoint(p) {
+			t.Errorf("expected %q NOT to be allowed for third-party client CORS", p)
+		}
+	}
+}

@@ -85,6 +85,10 @@ type MFAService interface {
 	TriggerChallenge(ctx context.Context, challengeToken string, factor string, cookieDeviceID string) error
 }
 
+type BackChannelLogoutNotifier interface {
+	NotifyBackChannelLogoutForUserClient(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID)
+}
+
 type Deps struct {
 	Config            *config.Config
 	Users             UserStore
@@ -95,6 +99,7 @@ type Deps struct {
 	OAuthLister       OAuthProviderLister
 	ClientConnections ClientConnectionStore
 	OIDCTokens        OIDCTokenRevoker
+	BackChannelLogout BackChannelLogoutNotifier
 	UserSync          UserIdentitySync
 	TxChecker         TxChecker
 }
@@ -109,6 +114,7 @@ type Service struct {
 	oauthLister       OAuthProviderLister
 	clientConnections ClientConnectionStore
 	oidcTokens        OIDCTokenRevoker
+	backChannelLogout BackChannelLogoutNotifier
 	userSync          UserIdentitySync
 	txChecker         TxChecker
 }
@@ -184,6 +190,7 @@ func NewService(deps Deps) *Service {
 		oauthLister:       deps.OAuthLister,
 		clientConnections: deps.ClientConnections,
 		oidcTokens:        deps.OIDCTokens,
+		backChannelLogout: deps.BackChannelLogout,
 		userSync:          deps.UserSync,
 		txChecker:         deps.TxChecker,
 	}
@@ -234,6 +241,9 @@ func (s *Service) DisconnectClient(ctx context.Context, userID uuid.UUID, client
 	}
 	if err := s.oidcTokens.DeleteConsent(ctx, userID, clientID); err != nil {
 		return err
+	}
+	if s.backChannelLogout != nil {
+		s.backChannelLogout.NotifyBackChannelLogoutForUserClient(ctx, userID, clientID)
 	}
 	return s.clientConnections.RemoveMember(ctx, clientID, userID)
 }

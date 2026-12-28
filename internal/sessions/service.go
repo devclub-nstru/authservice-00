@@ -171,12 +171,30 @@ func (s *Service) Create(ctx context.Context, userID uuid.UUID, deviceID string,
 		return nil, nil, errors.New("device id required")
 	}
 
-	if err := s.repo.RevokeActiveByUserDevice(ctx, userID, deviceID); err != nil {
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	now := time.Now()
+	revokedIDs, err := s.repo.RevokeActiveByUserDeviceTx(ctx, tx, userID, deviceID, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, sid := range revokedIDs {
+		if err := s.enqueueSessionRevokedTx(ctx, tx, userID, sid); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, err
 	}
 
 	sessionID := uuid.New()
-	now := time.Now()
+	now = time.Now()
 	pair, err := s.mintTokenPair(userID, sessionID, deviceID, now, s.cfg.SessionTTL)
 	if err != nil {
 		return nil, nil, err

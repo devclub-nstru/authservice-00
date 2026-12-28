@@ -97,6 +97,12 @@ func main() {
 	rbacService := rbac.NewService(rbacRepo, usersRepo)
 	rbacHandler := rbac.NewHandler(rbacService)
 
+	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo, asynqClient)
+	if err != nil {
+		log.Fatal("Unable to initialize OIDC service:", err)
+	}
+	clientsService.SetBackChannelLogoutNotifier(oidcService)
+
 	oauthService := oauth.NewService(cfg, oauthRepo, usersRepo, redisClient, rbacService)
 	authService := auth.NewService(auth.Deps{
 		Config:            cfg,
@@ -108,13 +114,10 @@ func main() {
 		OAuthLister:       oauthService,
 		ClientConnections: clientsRepo,
 		OIDCTokens:        oidcRepo,
+		BackChannelLogout: oidcService,
 		UserSync:          rbacService,
 		TxChecker:         oidcRepo,
 	})
-	oidcService, err := oidc.NewService(cfg, oidcRepo, clientsRepo, usersRepo, asynqClient)
-	if err != nil {
-		log.Fatal("Unable to initialize OIDC service:", err)
-	}
 	rateLimiter := middleware.NewRateLimiter(redisClient)
 	oidcHandler := oidc.NewHandler(oidcService, cfg, sessionsService, auditService, rateLimiter)
 

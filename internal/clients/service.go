@@ -15,6 +15,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const (
+	maxClientURIListLen = 50
+	maxClientURILen     = 2048
+	maxClientNameLen    = 120
+)
+
 var (
 	ErrClientNotFound    = errors.New("client not found")
 	ErrNotOwner          = errors.New("not the client owner")
@@ -32,11 +38,20 @@ type TokenAndConsentRevoker interface {
 	DeleteConsent(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID) error
 }
 
+type BackChannelLogoutNotifier interface {
+	NotifyBackChannelLogoutForUserClient(ctx context.Context, userID uuid.UUID, clientPK uuid.UUID)
+}
+
 type Service struct {
-	repo        *Repository
-	usersRepo   *users.Repository
-	redisClient *redis.Client
-	revoker     TokenAndConsentRevoker
+	repo              *Repository
+	usersRepo         *users.Repository
+	redisClient       *redis.Client
+	revoker           TokenAndConsentRevoker
+	backChannelLogout BackChannelLogoutNotifier
+}
+
+func (s *Service) SetBackChannelLogoutNotifier(notifier BackChannelLogoutNotifier) {
+	s.backChannelLogout = notifier
 }
 
 func NewService(repo *Repository, usersRepo *users.Repository, redisClient *redis.Client, revoker TokenAndConsentRevoker) *Service {
@@ -49,8 +64,15 @@ func NewService(repo *Repository, usersRepo *users.Repository, redisClient *redi
 }
 
 func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClientRequest) (*Client, string, []string, []string, []string, []string, error) {
+	if len(strings.TrimSpace(req.Name)) == 0 || len(req.Name) > maxClientNameLen {
+		return nil, "", nil, nil, nil, nil, fmt.Errorf("client name must be between 1 and %d characters", maxClientNameLen)
+	}
 	if len(req.RedirectURIs) == 0 {
 		return nil, "", nil, nil, nil, nil, ErrNoRedirectURIs
+	}
+	if len(req.RedirectURIs) > maxClientURIListLen || len(req.PostLogoutRedirectURIs) > maxClientURIListLen ||
+		len(req.AllowedOrigins) > maxClientURIListLen || len(req.AllowedDomains) > maxClientURIListLen {
+		return nil, "", nil, nil, nil, nil, fmt.Errorf("at most %d items allowed per URI/origin/domain list", maxClientURIListLen)
 	}
 	accessMode, err := validateAccessMode(req.AccessMode)
 	if err != nil {
@@ -166,6 +188,13 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, ownerID uuid.UUID, r
 		return err
 	}
 
+	if req.Name != nil && (len(strings.TrimSpace(*req.Name)) == 0 || len(*req.Name) > maxClientNameLen) {
+		return fmt.Errorf("client name must be between 1 and %d characters", maxClientNameLen)
+	}
+	if len(req.RedirectURIs) > maxClientURIListLen || len(req.PostLogoutRedirectURIs) > maxClientURIListLen ||
+		len(req.AllowedOrigins) > maxClientURIListLen || len(req.AllowedDomains) > maxClientURIListLen {
+		return fmt.Errorf("at most %d items allowed per URI/origin/domain list", maxClientURIListLen)
+	}
 	if req.RedirectURIs != nil {
 		if len(req.RedirectURIs) == 0 {
 			return ErrNoRedirectURIs
@@ -309,6 +338,9 @@ func (s *Service) RemoveMember(ctx context.Context, clientPK uuid.UUID, ownerID 
 		_ = s.revoker.RevokeTokensByUserAndClient(ctx, userID, clientPK)
 		_ = s.revoker.DeleteConsent(ctx, userID, clientPK)
 	}
+	if s.backChannelLogout != nil {
+		s.backChannelLogout.NotifyBackChannelLogoutForUserClient(ctx, userID, clientPK)
+	}
 	return nil
 }
 
@@ -337,6 +369,9 @@ func validateAvatarURL(rawURI string) error {
 }
 
 func validateRedirectURI(rawURI string) error {
+	if len(rawURI) > maxClientURILen {
+		return fmt.Errorf("URI exceeds maximum length of %d characters", maxClientURILen)
+	}
 	if strings.Contains(rawURI, "#") {
 		return errors.New("redirect URI must not contain fragment")
 	}
@@ -378,6 +413,9 @@ func validateLogoutURI(rawURI string, isBackChannel bool) error {
 }
 
 func validateAllowedOrigin(rawOrigin string) error {
+	if len(rawOrigin) > maxClientURILen {
+		return fmt.Errorf("origin exceeds maximum length of %d characters", maxClientURILen)
+	}
 	if strings.Contains(rawOrigin, "#") {
 		return errors.New("origin must not contain fragment")
 	}

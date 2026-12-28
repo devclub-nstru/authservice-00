@@ -8,10 +8,10 @@ import (
 )
 
 type SignupRequest struct {
-	Email      string `json:"email" binding:"required,email"`
-	Password   string `json:"password" binding:"required,min=8"`
-	Name       string `json:"name" binding:"omitempty"`
-	Tx         string `json:"tx" binding:"omitempty"`
+	Email      string `json:"email" binding:"required,email,max=254"`
+	Password   string `json:"password" binding:"required,min=8,max=72"`
+	Name       string `json:"name" binding:"omitempty,max=120"`
+	Tx         string `json:"tx" binding:"omitempty,max=128"`
 	KeepActive bool   `json:"keep_active" binding:"omitempty"`
 }
 

@@ -106,6 +106,9 @@ func ValidatePassword(password string) error {
 	if len(password) < 8 {
 		return errors.New("password must be at least 8 characters long")
 	}
+	if len(password) > 72 {
+		return errors.New("password must be at most 72 bytes long")
+	}
 
 	var hasUpper, hasLower, hasNumber, hasSpecial bool
 	for _, char := range password {

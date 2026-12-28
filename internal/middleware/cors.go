@@ -14,19 +14,18 @@ import (
 
 // isClientCORSEndpoint returns true only for OIDC/discovery endpoints that
 // third-party client origins are permitted to call from a browser.
-// First-party endpoints (/auth/*, /clients/*, /sessions/*, /mfa/*, /oidc/consent*)
-// remain strictly restricted to cfg.FrontendBaseURL.
+// First-party endpoints (/auth/*, /clients/*, /sessions/*, /mfa/*, /oidc/authorize,
+// /oidc/choose*, /oidc/consent*, /oidc/logout*) remain strictly restricted to cfg.FrontendBaseURL.
 func isClientCORSEndpoint(path string) bool {
 	if strings.HasPrefix(path, "/.well-known/") {
 		return true
 	}
-	if strings.HasPrefix(path, "/oidc/") {
-		if strings.HasPrefix(path, "/oidc/consent") {
-			return false
-		}
+	switch path {
+	case "/oidc/token", "/oidc/userinfo", "/oidc/introspect":
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // CORS is a middleware function that adds CORS headers to the response
