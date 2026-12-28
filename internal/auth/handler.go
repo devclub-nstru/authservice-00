@@ -749,7 +749,14 @@ func (h *Handler) PasswordSet(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.SetPassword(c.Request.Context(), userID, req.Password); err != nil {
+	var currentSessionID uuid.UUID
+	if sidVal, ok := c.Get(ctxkeys.SessionIDKey); ok {
+		if parsed, err := uuid.Parse(sidVal.(string)); err == nil {
+			currentSessionID = parsed
+		}
+	}
+
+	if err := h.service.SetPassword(c.Request.Context(), userID, req.Password, currentSessionID); err != nil {
 		h.handleError(c, err)
 		return
 	}

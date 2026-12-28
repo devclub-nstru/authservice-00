@@ -39,6 +39,9 @@ func (r *Repository) Insert(ctx context.Context, ev Event) error {
 	}
 	if ev.UserAgent != "" {
 		ua := ev.UserAgent
+		if len(ua) > 512 {
+			ua = ua[:512]
+		}
 		uaPtr = &ua
 	}
 

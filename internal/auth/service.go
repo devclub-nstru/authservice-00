@@ -558,7 +558,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, currentS
 	return nil
 }
 
-func (s *Service) SetPassword(ctx context.Context, userID uuid.UUID, password string) error {
+func (s *Service) SetPassword(ctx context.Context, userID uuid.UUID, password string, currentSessionID ...uuid.UUID) error {
 	if err := security.ValidatePassword(password); err != nil {
 		return err
 	}
@@ -573,7 +573,17 @@ func (s *Service) SetPassword(ctx context.Context, userID uuid.UUID, password st
 	if err != nil {
 		return err
 	}
-	return s.usersRepo.SetPassword(ctx, userID, passwordHash, true)
+	if err := s.usersRepo.SetPassword(ctx, userID, passwordHash, true); err != nil {
+		return err
+	}
+	if s.sessions != nil {
+		if len(currentSessionID) > 0 && currentSessionID[0] != uuid.Nil {
+			_ = s.sessions.RevokeAllExcept(ctx, userID, currentSessionID[0])
+		} else {
+			_ = s.sessions.RevokeAll(ctx, userID)
+		}
+	}
+	return nil
 }
 
 func (s *Service) VerifyEmail(ctx context.Context, token string, cookieDeviceID string, ipAddress string, userAgent string) (*VerifyEmailResult, error) {

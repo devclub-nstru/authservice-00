@@ -207,6 +207,9 @@ func (s *Service) Create(ctx context.Context, userID uuid.UUID, deviceID string,
 		ipPtr = &ipAddress
 	}
 	if userAgent != "" {
+		if len(userAgent) > 512 {
+			userAgent = userAgent[:512]
+		}
 		uaPtr = &userAgent
 	}
 

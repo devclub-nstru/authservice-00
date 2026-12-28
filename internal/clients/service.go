@@ -400,12 +400,15 @@ func validateLogoutURI(rawURI string, isBackChannel bool) error {
 		return err
 	}
 	if isBackChannel {
-		u, _ := url.ParseRequestURI(rawURI)
-		host := u.Hostname()
+		u, err := url.ParseRequestURI(rawURI)
+		if err != nil {
+			return err
+		}
+		host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 		if ip := net.ParseIP(host); ip != nil && isPrivateOrRestrictedIP(ip) {
 			return errors.New("backchannel logout URI must not target private or loopback IPs")
 		}
-		if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") || strings.HasSuffix(strings.ToLower(host), ".internal") {
+		if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 			return errors.New("backchannel logout URI must not target local/internal hostnames")
 		}
 	}

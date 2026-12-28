@@ -364,7 +364,6 @@ func (h *Handler) renderCallback(c *gin.Context, redirect bool, errCode string, 
 	if errCode != "" {
 		query.Set("status", "error")
 		query.Set("code", errCode)
-		query.Set("message", errMessage)
 	} else {
 		query.Set("status", "ok")
 		if data != nil {

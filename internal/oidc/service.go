@@ -986,7 +986,11 @@ func (s *Service) Logout(ctx context.Context, accessToken string) error {
 			return ErrTokenInvalid
 		}
 	}
-	return s.repo.RevokeTokensByUserAndClient(ctx, token.UserID, token.ClientPK)
+	if err := s.repo.RevokeTokensByUserAndClient(ctx, token.UserID, token.ClientPK); err != nil {
+		return err
+	}
+	s.NotifyBackChannelLogoutForUserClient(ctx, token.UserID, token.ClientPK)
+	return nil
 }
 
 func (s *Service) LogoutClientForUser(ctx context.Context, userID uuid.UUID, clientID string) error {
@@ -1245,6 +1249,17 @@ func translateScope(scope string) ConsentScopeItem {
 }
 
 func verifyPKCE(challenge string, verifier string) bool {
+	// RFC 7636 §4.1: code_verifier must be 43..128 chars from [A-Za-z0-9\-._~]
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+	for i := 0; i < len(verifier); i++ {
+		ch := verifier[i]
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+			ch == '-' || ch == '.' || ch == '_' || ch == '~') {
+			return false
+		}
+	}
 	h := sha256.Sum256([]byte(verifier))
 	computed := base64.RawURLEncoding.EncodeToString(h[:])
 	return subtle.ConstantTimeCompare([]byte(computed), []byte(challenge)) == 1
