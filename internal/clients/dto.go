@@ -10,6 +10,7 @@ type CreateClientRequest struct {
 	PostLogoutRedirectURIs []string `json:"post_logout_redirect_uris"`
 	AllowedOrigins         []string `json:"allowed_origins"`
 	AllowedDomains         []string `json:"allowed_domains"`
+	AllowedEmails          []string `json:"allowed_emails"`
 	BackChannelLogoutURI   *string  `json:"backchannel_logout_uri"`
 }
 

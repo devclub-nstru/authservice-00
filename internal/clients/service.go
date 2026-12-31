@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
 	"strings"
 
@@ -28,6 +29,7 @@ var (
 	ErrInvalidURI        = errors.New("invalid redirect URI")
 	ErrInvalidAccessMode = errors.New("access_mode must be 'open' or 'restricted'")
 	ErrInvalidDomain     = errors.New("invalid email domain")
+	ErrInvalidEmail      = errors.New("invalid email address")
 	ErrUserNotFound      = errors.New("user not found")
 	ErrAlreadyMember     = errors.New("user is already a member or already invited")
 	ErrInviteNotFound    = errors.New("invite not found")
@@ -71,8 +73,9 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 		return nil, "", nil, nil, nil, nil, ErrNoRedirectURIs
 	}
 	if len(req.RedirectURIs) > maxClientURIListLen || len(req.PostLogoutRedirectURIs) > maxClientURIListLen ||
-		len(req.AllowedOrigins) > maxClientURIListLen || len(req.AllowedDomains) > maxClientURIListLen {
-		return nil, "", nil, nil, nil, nil, fmt.Errorf("at most %d items allowed per URI/origin/domain list", maxClientURIListLen)
+		len(req.AllowedOrigins) > maxClientURIListLen || len(req.AllowedDomains) > maxClientURIListLen ||
+		len(req.AllowedEmails) > maxClientURIListLen {
+		return nil, "", nil, nil, nil, nil, fmt.Errorf("at most %d items allowed per URI/origin/domain/email list", maxClientURIListLen)
 	}
 	accessMode, err := validateAccessMode(req.AccessMode)
 	if err != nil {
@@ -94,6 +97,10 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 		}
 	}
 	normalizedDomains, err := normalizeDomains(req.AllowedDomains)
+	if err != nil {
+		return nil, "", nil, nil, nil, nil, err
+	}
+	normalizedEmails, err := normalizeEmails(req.AllowedEmails)
 	if err != nil {
 		return nil, "", nil, nil, nil, nil, err
 	}
@@ -134,6 +141,12 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateClien
 	created, err := s.repo.Create(ctx, client, req.RedirectURIs, req.PostLogoutRedirectURIs, req.AllowedOrigins, normalizedDomains)
 	if err != nil {
 		return nil, "", nil, nil, nil, nil, err
+	}
+
+	for _, addr := range normalizedEmails {
+		if _, err := s.repo.AddAllowedEmail(ctx, created.ID, addr, "member"); err != nil {
+			return nil, "", nil, nil, nil, nil, err
+		}
 	}
 
 	// Invalidate CORS cache
@@ -488,6 +501,29 @@ func normalizeDomains(raw []string) ([]string, error) {
 		if _, ok := seen[d]; !ok {
 			seen[d] = struct{}{}
 			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func normalizeEmails(raw []string) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.ToLower(strings.TrimSpace(item))
+		if trimmed == "" || len(trimmed) > 320 {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidEmail, item)
+		}
+		parsed, err := mail.ParseAddress(trimmed)
+		if err != nil || parsed.Address != trimmed || !strings.Contains(trimmed, "@") {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidEmail, item)
+		}
+		if _, ok := seen[trimmed]; !ok {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
 		}
 	}
 	return out, nil
